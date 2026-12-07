@@ -26,6 +26,7 @@ import base64
 import bisect
 import codecs
 import datetime
+import decimal
 import difflib
 import functools
 import hashlib
@@ -79,11 +80,11 @@ APP_URL = "https://github.com/DravenFrostfall/w3-linux-mod-manager"   # the proj
 NEXUS_APP_NAME = "w3-linux-mod-manager"    # how the app names itself to Nexus (Application-Name, User-Agent)
 # the version on Nexus: raise it with every upload, and give it a heading in CHANGELOG.md
 # 1.0: stable and feature complete. Fixes raise the last number (1.0.1), new features the middle one (1.1)
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.1"
 # Nexus login (OAuth 2.0 with PKCE). Paste the app's client ID from Nexus support between the quotes.
 # With it, Settings has a "Log in with Nexus" button, and update checks and Nexus downloads work.
-# Left empty, update checks still work (Nexus's public GraphQL API, no key), and downloads are off,
-# unless a developer's key file is there (NEXUS_KEY_FILE below).
+# Left empty, update checks still work (Nexus's public GraphQL API, no key), and downloads are off.
+# The app never uses a personal API key (Nexus: a public app logs in with OAuth; 3 Dec 2026).
 NEXUS_CLIENT_ID = ""
 # The port on this PC the login's answer comes back to: http://127.0.0.1:<port>/callback is the
 # callback URI registered with Nexus, so it must stay the same (see NEXUS_OAUTH_REDIRECT).
@@ -103,54 +104,11 @@ def _user_agent():
 
 
 USER_AGENT = _user_agent()
-# For testing while the app has no Nexus login (NEXUS_CLIENT_ID empty): a personal API key (from
-# the API Keys page of a Nexus account) in this file, next to the settings file in _ModManager,
-# and the app uses it for everything on Nexus, downloads included. Nexus allows personal keys for
-# testing and personal use, not as a public app's login, so the app never asks anyone for one:
-# without the file there's no key field, update checks go through Nexus's public GraphQL API and
-# downloads wait for the login. Once NEXUS_CLIENT_ID is filled in, the file is ignored and
-# everyone, the developer too, logs in with Nexus.
-NEXUS_KEY_FILE = "nexus_key.txt"
-_KEY_SEEN = {}
-
-
-def key_file():
-    """Where a developer's key file goes: next to the settings file."""
-    return Path(CONFIG_FILE).parent / NEXUS_KEY_FILE
-
-
-def file_key():
-    """The personal API key in the key file (its first line), or "" (no file, or the app has its
-    Nexus login). Read again only when the file changes; made readable by you alone if it isn't."""
-    if NEXUS_CLIENT_ID:
-        return ""
-    path = key_file()
-    try:
-        st = path.stat()
-    except OSError:
-        return ""
-    sig = (str(path), st.st_mtime_ns, st.st_size)
-    if _KEY_SEEN.get("sig") != sig:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
-        if st.st_mode & 0o077:
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-        _KEY_SEEN.update(sig=sig, key=next((l.strip() for l in text.splitlines() if l.strip()), ""))
-    return _KEY_SEEN["key"]
-
-
 def nexus_on(cfg=None):
-    """Does the app use Nexus's keyed API (downloads, the usual update check)? With the login set
-    up, yes; before that, only with a developer's key file (see NEXUS_KEY_FILE). Without it, update
-    checks go through the public GraphQL API."""
-    if NEXUS_CLIENT_ID:
-        return True
-    return bool(file_key())
+    """Does the app use Nexus's logged-in API (downloads, the usual update check)? Only with its
+    Nexus login set up (NEXUS_CLIENT_ID). Without it, update checks go through the public GraphQL
+    API, which needs no login."""
+    return bool(NEXUS_CLIENT_ID)
 MANAGER_DIRNAME = "_ModManager"
 VENV_NAME = "w3modmanager_venv"       # the launcher's private Python setup, when the system has no PyQt6
 COMPILED_NAME = "w3modmanager.compiled"  # the launcher's ready-to-run copy of the app (see the launcher)
@@ -245,18 +203,11 @@ def load_config():
     if not cfg.get("game_dir") and HOME_GAME is not None and is_game_dir(HOME_GAME):
         cfg["game_dir"] = str(HOME_GAME)          # the app sits in the game's _ModManager: that game
     cfg.pop("nexus_oauth", None)                  # the login's tokens: only ever through oauth_tokens()
-    if not NEXUS_CLIENT_ID:
-        # no Nexus login yet: a key saved in the settings earlier isn't used (it stays in the file,
-        # untouched); a developer's key file is (see NEXUS_KEY_FILE)
-        _HELD.update({k: cfg.pop(k) for k in ("nexus_key",) if k in cfg})
-        if file_key():
-            cfg["nexus_key"] = file_key()
-    else:
-        _HELD.clear()
+    if cfg.get("nexus_key") not in (None, "", NEXUS_OAUTH):
+        # a personal API key an older version kept: never used, and gone from the file at the next save
+        cfg.pop("nexus_key")
+        cfg.pop("nexus_login", None)
     return cfg
-
-
-_HELD = {}
 
 
 def save_config(cfg):
@@ -265,12 +216,9 @@ def save_config(cfg):
     if home is not None and (CONFIG_DIR is None or Path(CONFIG_DIR).resolve() != home.resolve()) \
             and APP_DIR.name.lower() != MANAGER_DIRNAME.lower():
         cfg = _adopt_home(home, cfg)
-    if not NEXUS_CLIENT_ID:
-        # the key file's key never goes into the settings file; one saved there earlier stays as it was
-        fk = file_key()
-        cfg = {**{k: v for k, v in cfg.items() if k not in _HELD and not (k == "nexus_key" and fk and v == fk)},
-               **_HELD}
-    cfg = {k: v for k, v in cfg.items() if k != "nexus_oauth"}
+    # never a personal API key: "nexus_key" only says whether the Nexus login is on
+    cfg = {k: v for k, v in cfg.items() if k != "nexus_oauth"
+           and not (k == "nexus_key" and v not in ("", NEXUS_OAUTH))}
     tokens = oauth_tokens()                       # this process's own copy, never an older one
     if tokens:
         cfg["nexus_oauth"] = tokens
@@ -278,7 +226,7 @@ def save_config(cfg):
 
 
 def _write_config_file(path, cfg):
-    """The settings file, readable by you alone (it can hold a Nexus login or API key), replaced
+    """The settings file, readable by you alone (it can hold the Nexus login's tokens), replaced
     in one step so a crash never leaves half a file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1346,15 +1294,16 @@ class NexusUnreachable(RuntimeError):
 
 class NexusForbidden(RuntimeError):
     """Nexus answered 403 for one page: hidden by its author, removed, or under moderation.
-    The API key itself is fine (a bad key gets 401, and is checked first)."""
+    The login itself is fine (a bad one gets 401, and is checked first)."""
 
 
 def nexus_auth(api_key):
-    """The header that says who's asking: the OAuth access token when logged in with Nexus
-    (`Authorization: Bearer …`, which both API versions accept), else a personal API key."""
+    """The header that says who's asking: the OAuth access token of the Nexus login
+    (`Authorization: Bearer …`, which both API versions accept). Nothing else is ever sent: no
+    personal API key. Not logged in: NexusKeyRejected, before anything is asked."""
     if api_key == NEXUS_OAUTH:
         return {"Authorization": f"Bearer {oauth_access_token()}"}
-    return {"apikey": api_key}
+    raise NexusKeyRejected("Log in with Nexus in Settings.")
 
 
 def nexus_get(path, api_key, _again=True, _retry=True):
@@ -1377,8 +1326,7 @@ def nexus_get(path, api_key, _again=True, _retry=True):
             oauth_set({**oauth_tokens(), "expires_at": 0})
             return nexus_get(path, api_key, _again=False)
         if e.code == 401 or (e.code == 403 and "/users/validate" in path):
-            raise NexusKeyRejected("Nexus rejected the login. Log in again in Settings." if api_key == NEXUS_OAUTH else
-                                   "Nexus rejected the API key. Check it in Settings.") from e
+            raise NexusKeyRejected("Nexus rejected the login. Log in again in Settings.") from e
         if e.code == 403:
             raise NexusForbidden("Nexus won't show this mod's page (hidden, removed or under moderation).") from e
         if e.code == 429:
@@ -1404,7 +1352,7 @@ def nexus_get(path, api_key, _again=True, _retry=True):
 
 
 # --- Nexus without a login: the public GraphQL API (v2) ------------------------------------------
-# Without a Nexus login (or a personal key in a testing build) the update check and changelogs come
+# Without a Nexus login the update check and changelogs come
 # from Nexus's GraphQL API, which needs no key and no registration for public mod data ("Most of
 # GraphQL V2 is accessible without authentication"; Nexus support: GraphQL "can be used without
 # registering" when an app doesn't download files). Downloads still need the login. Once there is
@@ -5260,9 +5208,8 @@ def rsblob_parse(data):
             lst = []
             for _ in range(r.vlq()):
                 nm, hint, flags = r.name(), r.text(), r.vlq()
-                typ, owner = r.name(), r.name()
-                r.name()                                 # empty in every blob seen
-                lst.append({"name": nm, "hint": hint, "flags": flags, "type": typ, "owner": owner})
+                typ, owner, bind = r.name(), r.name(), r.name()   # bind: an autobind's component (or "single")
+                lst.append({"name": nm, "hint": hint, "flags": flags, "type": typ, "owner": owner, "bind": bind})
             return lst
 
         def node():
@@ -5478,14 +5425,15 @@ def _operator(op_id):
 
 
 class _Expr:
-    __slots__ = ("text", "prec", "enum_type", "type", "inner", "literal")
+    __slots__ = ("text", "prec", "enum_type", "type", "inner", "literal", "cast", "branches")
 
-    def __init__(self, text, prec, enum_type=None, type=None, inner=None, literal=None):
-        self.text, self.prec, self.enum_type, self.type, self.inner, self.literal = \
-            text, prec, enum_type, type, inner, literal
+    def __init__(self, text, prec, enum_type=None, type=None, inner=None, literal=None, cast=False, branches=None):
+        self.text, self.prec, self.enum_type, self.type, self.inner, self.literal, self.cast, self.branches = \
+            text, prec, enum_type, type, inner, literal, cast, branches
 
     def with_(self, **kw):
-        e = _Expr(self.text, self.prec, self.enum_type, self.type, self.inner, self.literal)
+        e = _Expr(self.text, self.prec, self.enum_type, self.type, self.inner, self.literal, self.cast,
+                  self.branches)
         for k, v in kw.items():
             setattr(e, k, v)
         return e
@@ -5503,18 +5451,22 @@ def _fmt_float(f):
         return str(f)
     for p in range(1, 10):
         s = f"{f:.{p}g}"
-        if struct.unpack("<f", struct.pack("<f", float(s)))[0] == f:
-            break
+        try:
+            if struct.unpack("<f", struct.pack("<f", float(s)))[0] == f:
+                break
+        except OverflowError:                                # rounded past the largest float: more digits
+            continue
     if "e" in s:
-        mant, ex = s.split("e")
-        s = f"{mant}E{int(ex)}"
-    elif "." not in s:
+        s = format(decimal.Decimal(s), "f")                  # 1e+01 -> 10, 1e-05 -> 0.00001
+    if "." not in s:
         s += ".0"
     return s
 
 
 def _quote(s):
-    return '"' + "".join({'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(c, c) for c in s) + '"'
+    """A string as WitcherScript writes it. The compiler turns only \\" into a quote; any other backslash
+    stays a backslash (the game's own "levels\\novigrad\\novigrad.w2w"), so nothing else is escaped."""
+    return '"' + s.replace('"', '\\"') + '"'
 
 
 def _ws_type(t):
@@ -5560,37 +5512,128 @@ def _vanilla_enums(scripts_dir):
                 for f in files:
                     if f.lower().endswith(".ws"):
                         for m in _ENUM_DECL_RE.finditer(_script_text(Path(dp, f))):
-                            vals, nxt = {}, 0
+                            vals, hi = {}, -1
                             for raw in m.group(2).split(","):
                                 parts = [x.strip() for x in raw.split("=", 1)]
                                 if not parts[0]:
                                     continue
+                                val = hi + 1                 # no number: one past the highest so far
                                 if len(parts) == 2:
                                     try:
-                                        nxt = int(parts[1], 16) if parts[1].lower().startswith("0x") else int(parts[1])
+                                        val = int(parts[1], 16) if parts[1].lower().startswith("0x") else int(parts[1])
                                     except ValueError:
                                         pass
-                                vals.setdefault(nxt, parts[0])
-                                nxt += 1
+                                hi = max(hi, val)
+                                vals.setdefault(val, parts[0])
                             hit.setdefault(m.group(1), vals)
         _VANILLA_ENUMS[key] = hit
     return hit
 
 
+_ENGINE_ENUMS = {                                   # names of enums the engine declares, as the game's scripts use them
+    'EAIAttitude': {0: 'AIA_Friendly', 1: 'AIA_Neutral', 2: 'AIA_Hostile'},
+    'EActorActionType': {0: 'ActorAction_None', 128: 'ActorAction_Exploration'},
+    'EAnimationEventType': {0: 'AET_Tick', 1: 'AET_DurationStart', 2: 'AET_DurationStartInTheMiddle', 3: 'AET_DurationEnd', 4: 'AET_Duration'},
+    'EAnimationManualSyncType': {0: 'AMST_SyncBeginning', 2: 'AMST_SyncMatchEvents'},
+    'EArbitratorPriorities': {50: 'BTAP_Emergency', 66: 'BTAP_AboveEmergency2', 86: 'BTAP_AboveCombat'},
+    'EAsyncCheckResult': {1: 'ASR_ReadyTrue'},
+    'EAsyncTestResult': {0: 'EAsyncTastResult_Failure', 1: 'EAsyncTastResult_Success', 2: 'EAsyncTastResult_Pending', 3: 'EAsyncTastResult_Invalidated'},
+    'EAttackDirection': {0: 'AD_Front', 1: 'AD_Left', 2: 'AD_Right', 3: 'AD_Back'},
+    'EAttackDistance': {0: 'ADIST_Small', 1: 'ADIST_Medium', 2: 'ADIST_MediumLarge', 3: 'ADIST_Large', 4: 'ADIST_ExtraLarge'},
+    'EBTNodeStatus': {0: 'BTNS_Active', 1: 'BTNS_Failed', 2: 'BTNS_Completed'},
+    'EBaseCharacterStats': {0: 'BCS_Vitality', 1: 'BCS_Essence', 2: 'BCS_Stamina', 3: 'BCS_Toxicity', 4: 'BCS_Focus', 5: 'BCS_Morale', 6: 'BCS_Air', 7: 'BCS_Panic', 8: 'BCS_PanicStatic', 9: 'BCS_SwimmingStamina', 10: 'BCS_Undefined', 11: 'BCS_Rested'},
+    'EBatchQueryQueryFlag': {1: 'EQQF_IMPACT'},
+    'EBatchQueryState': {1: 'BQS_NotReady', 2: 'BQS_Processed'},
+    'EBufferActionType': {0: 'EBAT_EMPTY', 1: 'EBAT_LightAttack', 2: 'EBAT_HeavyAttack', 3: 'EBAT_CastSign', 4: 'EBAT_ItemUse', 5: 'EBAT_Parry', 6: 'EBAT_Dodge', 7: 'EBAT_SpecialAttack_Light', 8: 'EBAT_SpecialAttack_Heavy', 9: 'EBAT_Roll', 10: 'EBAT_Ciri_SpecialAttack', 11: 'EBAT_Ciri_SpecialAttack_Heavy', 12: 'EBAT_Ciri_Counter', 13: 'EBAT_Ciri_Dodge', 14: 'EBAT_Draw_Steel', 15: 'EBAT_Draw_Silver', 16: 'EBAT_Sheathe_Sword'},
+    'ECharacterDefenseStats': {0: 'CDS_None', 1: 'CDS_PhysicalRes', 2: 'CDS_BleedingRes', 3: 'CDS_PoisonRes', 4: 'CDS_FireRes', 5: 'CDS_FrostRes', 6: 'CDS_ShockRes', 7: 'CDS_ForceRes', 8: 'CDS_FreezeRes', 9: 'CDS_WillRes', 10: 'CDS_BurningRes', 11: 'CDS_SlashingRes', 12: 'CDS_PiercingRes', 13: 'CDS_BludgeoningRes', 14: 'CDS_RendingRes', 15: 'CDS_ElementalRes', 16: 'CDS_DoTBurningDamageRes', 17: 'CDS_DoTPoisonDamageRes', 18: 'CDS_DoTBleedingDamageRes'},
+    'ECharacterPhysicsState': {3: 'CPS_Swimming'},
+    'ECollisionSides': {0: 'CS_FRONT', 1: 'CS_RIGHT', 2: 'CS_BACK', 3: 'CS_LEFT', 4: 'CS_FRONT_LEFT', 5: 'CS_FRONT_RIGHT', 6: 'CS_BACK_RIGHT', 7: 'CS_BACK_LEFT', 8: 'CS_CENTER'},
+    'ECombatActionType': {0: 'CAT_Attack', 1: 'CAT_SpecialAttack', 2: 'CAT_Dodge', 3: 'CAT_Roll', 4: 'CAT_ItemThrow', 6: 'CAT_CastSign', 8: 'CAT_PreAttack', 9: 'CAT_Parry', 10: 'CAT_Crossbow', 12: 'CAT_CiriDodge'},
+    'EComboAttackType': {0: 'ComboAT_Normal', 1: 'ComboAT_Directional'},
+    'EDialogActionIcon': {1: 'DialogAction_NONE', 2: 'DialogAction_AXII', 4: 'DialogAction_CONTENT_MISSING', 8: 'DialogAction_BRIBE', 16: 'DialogAction_HOUSE', 32: 'DialogAction_PERSUASION', 64: 'DialogAction_GETBACK', 128: 'DialogAction_GAME_DICES', 256: 'DialogAction_GAME_FIGHT', 512: 'DialogAction_GAME_WRESTLE', 1024: 'DialogAction_CRAFTING', 2048: 'DialogAction_SHOPPING', 8192: 'DialogAction_EXIT', 16384: 'DialogAction_HAIRCUT', 32768: 'DialogAction_MONSTERCONTRACT', 65536: 'DialogAction_BET', 131072: 'DialogAction_STORAGE', 262144: 'DialogAction_GIFT', 524288: 'DialogAction_GAME_DRINK', 1048576: 'DialogAction_GAME_DAGGER', 2097152: 'DialogAction_SMITH', 4194304: 'DialogAction_ARMORER', 8388608: 'DialogAction_RUNESMITH', 16777216: 'DialogAction_TEACHER', 33554432: 'DialogAction_FAST_TRAVEL', 67108864: 'DialogAction_GAME_CARDS', 134217728: 'DialogAction_SHAVING', 268435456: 'DialogAction_AUCTION'},
+    'EDifficultyMode': {0: 'EDM_NotSet', 1: 'EDM_Easy', 2: 'EDM_Medium', 3: 'EDM_Hard', 4: 'EDM_Hardcore'},
+    'EDismountType': {1: 'DT_normal', 2: 'DT_shakeOff', 4: 'DT_ragdoll', 8: 'DT_instant', 1024: 'DT_fromScript'},
+    'EEntityGameplayEffectFlags': {2: 'EGEF_CatViewHiglight'},
+    'EExplorationType': {1: 'ET_Ladder', 9: 'ET_Boat_B', 10: 'ET_Boat_P', 11: 'ET_Boat_Enter_From_Beach', 13: 'ET_Fence_OneSided', 14: 'ET_Ledge', 15: 'ET_Boat_Passenger_B'},
+    'EFinisherSide': {0: 'FinisherLeft', 1: 'FinisherRight'},
+    'EFocusModeVisibility': {0: 'FMV_None', 1: 'FMV_Interactive', 2: 'FMV_Clue'},
+    'EGlobalEventCategory': {0: 'GEC_Empty', 2: 'GEC_Tag', 3: 'GEC_Fact', 4: 'GEC_ScriptsCustom0', 5: 'GEC_ScriptsCustom1', 6: 'GEC_ScriptsCustom2', 7: 'GEC_ScriptsCustom3', 8: 'GEC_ScriptsCustom4', 9: 'GEC_ScriptsCustom5', 10: 'GEC_ScriptsCustom6', 11: 'GEC_ScriptsCustom7', 12: 'GEC_ScriptsCustom8', 14: 'GEC_Last'},
+    'EGlobalEventType': {0: 'GET_Unknown'},
+    'EInputKey': {0: 'IK_None', 1: 'IK_LeftMouse', 2: 'IK_RightMouse', 3: 'IK_MiddleMouse', 8: 'IK_Backspace', 9: 'IK_Tab', 13: 'IK_Enter', 16: 'IK_Shift', 17: 'IK_Ctrl', 18: 'IK_Alt', 19: 'IK_Pause', 20: 'IK_CapsLock', 27: 'IK_Escape', 32: 'IK_Space', 33: 'IK_PageUp', 34: 'IK_PageDown', 35: 'IK_End', 36: 'IK_Home', 37: 'IK_Left', 38: 'IK_Up', 39: 'IK_Right', 40: 'IK_Down', 41: 'IK_Select', 42: 'IK_Print', 43: 'IK_Execute', 44: 'IK_PrintScrn', 45: 'IK_Insert', 46: 'IK_Delete', 48: 'IK_0', 49: 'IK_1', 50: 'IK_2', 51: 'IK_3', 52: 'IK_4', 53: 'IK_5', 54: 'IK_6', 55: 'IK_7', 56: 'IK_8', 57: 'IK_9', 65: 'IK_A', 66: 'IK_B', 67: 'IK_C', 68: 'IK_D', 69: 'IK_E', 70: 'IK_F', 71: 'IK_G', 72: 'IK_H', 73: 'IK_I', 74: 'IK_J', 75: 'IK_K', 76: 'IK_L', 77: 'IK_M', 78: 'IK_N', 79: 'IK_O', 80: 'IK_P', 81: 'IK_Q', 82: 'IK_R', 83: 'IK_S', 84: 'IK_T', 85: 'IK_U', 86: 'IK_V', 87: 'IK_W', 88: 'IK_X', 89: 'IK_Y', 90: 'IK_Z', 96: 'IK_NumPad0', 97: 'IK_NumPad1', 98: 'IK_NumPad2', 99: 'IK_NumPad3', 100: 'IK_NumPad4', 101: 'IK_NumPad5', 102: 'IK_NumPad6', 103: 'IK_NumPad7', 104: 'IK_NumPad8', 105: 'IK_NumPad9', 106: 'IK_NumStar', 107: 'IK_NumPlus', 108: 'IK_Separator', 109: 'IK_NumMinus', 110: 'IK_NumPeriod', 111: 'IK_NumSlash', 136: 'IK_Pad_A_CROSS', 137: 'IK_Pad_B_CIRCLE', 138: 'IK_Pad_X_SQUARE', 139: 'IK_Pad_Y_TRIANGLE', 140: 'IK_Pad_Start', 141: 'IK_Pad_Back_Select', 142: 'IK_Pad_DigitUp', 143: 'IK_Pad_DigitDown', 144: 'IK_Pad_DigitLeft', 145: 'IK_Pad_DigitRight', 146: 'IK_Pad_LeftThumb', 147: 'IK_Pad_RightThumb', 148: 'IK_Pad_LeftShoulder', 149: 'IK_Pad_RightShoulder', 150: 'IK_Pad_LeftTrigger', 151: 'IK_Pad_RightTrigger', 153: 'IK_Pad_LeftAxisY', 156: 'IK_NumLock', 157: 'IK_ScrollLock', 160: 'IK_LShift', 161: 'IK_RShift', 162: 'IK_LControl', 163: 'IK_RControl', 193: 'IK_Mouse4', 194: 'IK_Mouse5', 195: 'IK_Mouse6', 196: 'IK_Mouse7', 197: 'IK_Mouse8', 236: 'IK_MouseWheelUp', 237: 'IK_MouseWheelDown', 256: 'IK_PS4_TOUCH_PRESS'},
+    'EInteractionPriority': {-2: 'IP_Max_Unpushable', -1: 'IP_NotSet', 0: 'IP_Prio_0', 3: 'IP_Prio_3', 5: 'IP_Prio_5', 12: 'IP_Prio_12', 14: 'IP_Prio_14'},
+    'EInventoryEventType': {2: 'IET_ItemRemoved', 3: 'IET_ItemQuantityChanged'},
+    'EJournalStatus': {0: 'JS_Inactive', 1: 'JS_Active', 2: 'JS_Success', 3: 'JS_Failed'},
+    'ELoadGameResult': {0: 'LOAD_NotInitialized', 1: 'LOAD_Initializing', 3: 'LOAD_Loading', 4: 'LOAD_Error', 5: 'LOAD_MissingContent'},
+    'EMinigameState': {2: 'EMS_None', 16: 'EMS_End_PlayerWon', 32: 'EMS_End_PlayerLost', 256: 'EMS_End_PlayerForfeited'},
+    'EModFilterSortDirection': {0: 'MFSD_Ascending', 1: 'MFSD_Descending'},
+    'EModFilterSortType': {0: 'MFST_ID', 1: 'MFST_LoadOrder', 2: 'MFST_DownloadsToday', 3: 'MFST_SubscriberCount', 4: 'MFST_Rating', 5: 'MFST_DateMarkedLive', 6: 'MFST_DateUpdated', 7: 'MFST_DownloadsTotal', 8: 'MFST_Alphabetical'},
+    'EModGallerySize': {0: 'MGS_Original', 1: 'MGS_320', 2: 'MGS_1280'},
+    'EModLogoSize': {0: 'MLS_Original', 1: 'MLS_320', 2: 'MLS_640', 3: 'MLS_1280'},
+    'EModProgressStage': {1: 'MPS_Downloading', 2: 'MPS_Extracting'},
+    'EModRatingType': {1: 'MRT_Upvote', 2: 'MRT_Downvote'},
+    'EModState': {0: 'MS_InstallStarted', 1: 'MS_Installed', 2: 'MS_UpdateStarted', 3: 'MS_Updated', 4: 'MS_UninstallStarted', 5: 'MS_Uninstalled'},
+    'EMountType': {1: 'MT_normal', 2: 'MT_instant', 1024: 'MT_fromScript'},
+    'EMoveFailureAction': {1: 'MFA_EXIT'},
+    'EMoveType': {0: 'MT_Walk', 1: 'MT_Run', 2: 'MT_FastRun', 3: 'MT_Sprint', 4: 'MT_AbsSpeed'},
+    'EMovementAdjustmentNotify': {1: 'MAN_LocationAdjustmentReachedDestination', 3: 'MAN_AdjustmentEnded'},
+    'ENPCGroupType': {0: 'ENGT_Enemy', 1: 'ENGT_Commoner', 2: 'ENGT_Quest', 3: 'ENGT_Guard'},
+    'ENavigationReachabilityTestType': {0: 'ENavigationReachability_Any'},
+    'ENewGamePlusStatus': {0: 'NGP_Success', 1: 'NGP_Invalid', 2: 'NGP_CantLoad', 3: 'NGP_TooOld', 4: 'NGP_RequirementsNotMet', 5: 'NGP_InternalError', 6: 'NGP_ContentRequired', 8: 'NGP_OnNGP'},
+    'ENpcStance': {0: 'NS_Normal', 1: 'NS_Strafe', 2: 'NS_Retreat', 3: 'NS_Guarded', 4: 'NS_Wounded', 5: 'NS_Fly', 6: 'NS_Swim'},
+    'EOrientationTarget': {0: 'OT_Player', 1: 'OT_Actor', 2: 'OT_CustomHeading', 3: 'OT_Camera', 4: 'OT_CameraOffset', 5: 'OT_None'},
+    'EPersistanceMode': {0: 'PM_DontPersist', 2: 'PM_Persist'},
+    'EPropertyAnimationOperation': {0: 'PAO_Play', 1: 'PAO_Stop', 2: 'PAO_Rewind'},
+    'EPropertyCurveMode': {0: 'PCM_Forward', 1: 'PCM_Backward'},
+    'EQuestManageFastTravelOperation': {0: 'QMFT_EnableAndShow', 1: 'QMFT_EnableOnly', 2: 'QMFT_ShowOnly'},
+    'ER4CommonStats': {0: 'CS_VITALITY', 1: 'CS_TOXICITY', 7: 'CS_DIFFICULTY_LVL'},
+    'ER4TelemetryEvents': {0: 'TE_STATE_HORSE_RIDING', 1: 'TE_STATE_SAILING', 2: 'TE_STATE_AIM_THROW', 3: 'TE_STATE_COMBAT', 4: 'TE_STATE_EXPLORING', 5: 'TE_STATE_DIALOG', 6: 'TE_STATE_SWIMMING', 9: 'TE_HERO_LEVEL_UP', 10: 'TE_HERO_EXP_EARNED', 11: 'TE_HERO_SKILL_POINT_EARNED', 12: 'TE_HERO_SKILL_UP', 13: 'TE_HERO_CASH_CHANGED', 15: 'TE_HERO_FOCUS_ON', 16: 'TE_HERO_FOCUS_OFF', 17: 'TE_HERO_MUTAGEN_USED', 19: 'TE_HERO_GWENT_MATCH_STARTED', 20: 'TE_HERO_GWENT_MATCH_ENDED', 23: 'TE_FIGHT_PLAYER_DIES', 24: 'TE_FIGHT_PLAYER_ATTACKS', 25: 'TE_FIGHT_PLAYER_USE_SIGN', 26: 'TE_FIGHT_ENEMY_DIES', 27: 'TE_FIGHT_ENEMY_GETS_HIT', 28: 'TE_FIGHT_HERO_GETS_HIT', 29: 'TE_FIGHT_HERO_THROWS_BOMB', 30: 'TE_ITEM_COOKED', 31: 'TE_ELIXIR_USED', 32: 'TE_INV_ITEM_EQUIPPED', 33: 'TE_INV_ITEM_UNEQUIPPED', 34: 'TE_INV_ITEM_PICKED', 35: 'TE_INV_ITEM_DROPPED', 36: 'TE_INV_ITEM_SOLD', 37: 'TE_INV_ITEM_BOUGHT', 38: 'TE_INV_QUEST_COMPLETED'},
+    'EReportParamType': {2: 'RPT_NotWorking'},
+    'ERidingManagerTask': {0: 'RMT_None', 2: 'RMT_DismountHorse'},
+    'ESaveComboStatus': {20: 'SCO_Local', 60: 'SCO_Uploading'},
+    'ESaveGameType': {1: 'SGT_AutoSave', 2: 'SGT_QuickSave', 3: 'SGT_Manual', 4: 'SGT_ForcedCheckPoint', 5: 'SGT_CheckPoint'},
+    'EScriptQueryFlags': {1: 'FLAG_ExcludePlayer', 2: 'FLAG_OnlyActors', 4: 'FLAG_OnlyAliveActors', 32: 'FLAG_ExcludeTarget', 64: 'FLAG_Attitude_Neutral', 128: 'FLAG_Attitude_Friendly', 256: 'FLAG_Attitude_Hostile', 16384: 'FLAG_TestLineOfSight'},
+    'ESessionRestoreResult': {1: 'RESTORE_DataCorrupted', 2: 'RESTORE_DLCRequired', 3: 'RESTORE_MissingContent', 4: 'RESTORE_InternalError', 5: 'RESTORE_NoGameDefinition', 6: 'RESTORE_WrongGameVersion'},
+    'EShowFlags': {1: 'SHOW_AI', 28: 'SHOW_Exploration', 220: 'SHOW_Containers'},
+    'ESpawnTreeSpawnVisibility': {0: 'STSV_SPAWN_HIDEN'},
+    'EStorySceneGameplayAIAttitudeTowardsPlayer': {255: 'SSGAIATP_KeepCurrent'},
+    'EStorySceneSignalType': {0: 'SSST_Accept', 1: 'SSST_Highlight', 2: 'SSST_Skip'},
+    'ESwitchOperation': {0: 'SO_TurnOn', 1: 'SO_TurnOff', 2: 'SO_Toggle', 3: 'SO_Reset', 4: 'SO_Enable', 5: 'SO_Disable', 6: 'SO_Lock', 7: 'SO_Unlock'},
+    'ESyncRotationUsingRefBoneType': {0: 'SRT_TowardsOtherEntity'},
+    'ETermsLinkType': {0: 'MLT_ModioTerms', 1: 'MLT_ModioPrivacy', 2: 'MLT_CDPREula', 3: 'MLT_CDPRPrivacy', 4: 'MLT_CDPRFanContent'},
+    'ETickGroup': {0: 'TICK_PrePhysics', 2: 'TICK_Main'},
+    'EVehicleMountStatus': {0: 'VMS_mountInProgress', 1: 'VMS_mounted', 2: 'VMS_dismountInProgress', 3: 'VMS_dismounted'},
+    'EVehicleMountType': {1: 'VMT_ApproachAndMount', 2: 'VMT_MountIfPossible', 3: 'VMT_TeleportAndMount', 4: 'VMT_ImmediateUse'},
+    'EVehicleSlot': {0: 'EVS_driver_slot', 1: 'EVS_passenger_slot'},
+    'EVehicleType': {0: 'EVT_Horse', 1: 'EVT_Boat', 2: 'EVT_Undefined'},
+    'EWitcherSwordType': {0: 'WST_Silver', 1: 'WST_Steel'},
+    'EWoundTypeFlags': {1: 'WTF_Cut', 2: 'WTF_Explosion', 4: 'WTF_Frost', 7: 'WTF_All'},
+    'GamepadTriggerEffectMode': {0: 'GTFX_Off', 3: 'GTFX_MultiFeedback', 4: 'GTFX_Vibration', 5: 'GTFX_MultiVibration', 6: 'GTFX_Weapon'},
+    'MouserControllerScheme': {0: 'MouserControllerScheme_None', 1: 'MouserControllerScheme_Dynamic', 2: 'MouserControllerScheme_Comfort'},
+    'OunceGamepadStyle': {3: 'OunceGamepadStyle_JoyDual'},
+    'PhotomodeParameterId': {0: 'PM_Camera_Preset', 1: 'PM_Camera_FOV', 2: 'PM_Camera_Tilt', 3: 'PM_DOF_Enable', 4: 'PM_DOF_Autofocus', 5: 'PM_DOF_Aperture', 6: 'PM_DOF_FocusDistance', 7: 'PM_Exposure', 8: 'PM_Contrast', 9: 'PM_Highlights', 10: 'PM_Temperature', 11: 'PM_Saturation', 12: 'PM_ChromaticAberration', 13: 'PM_Grain', 16: 'PM_Vignette', 18: 'PM_Weather', 19: 'PM_TimeOfDay', 20: 'PM_EnvDef', 21: 'PM_UI_Thirds', 22: 'PM_Hide_NPCs', 23: 'PM_NPC_Filtering', 24: 'PM_Selected_NPC', 25: 'PM_Appearance', 26: 'PM_Camera_Noclip', 27: 'PM_PhotoAspectRatio', 28: 'PM_Blackbars', 29: 'PM_Camera_Location', 30: 'PM_Max', 31: 'PM_Char_SlotSelector', 32: 'PM_Char_FacialExpression', 33: 'PM_Char_PoseCategory', 34: 'PM_Char_Pose', 35: 'PM_Char_LookAtCamera', 36: 'PM_Char_Transform_Rotate', 37: 'PM_Char_Transform_LeftRight', 38: 'PM_Char_Transform_CloseFar', 39: 'PM_Char_Transform_UpDown', 40: 'PM_Prop_SlotSelector', 41: 'PM_Prop_Transform_Rotate', 42: 'PM_Prop_Transform_LeftRight', 43: 'PM_Prop_Transform_CloseFar', 44: 'PM_Prop_Transform_UpDown', 45: 'PM_Prop_Filtering', 46: 'PM_Light_SlotSelector', 47: 'PM_Light_State', 48: 'PM_Light_Shadow', 49: 'PM_Light_Brightness', 50: 'PM_Light_Range', 51: 'PM_Light_Hue', 52: 'PM_Light_Saturation', 53: 'PM_Light_Luminance', 54: 'PM_Char_TempSelector', 55: 'PM_Prop_TempSelector', 56: 'PM_Hide_AddCharacters', 57: 'PM_AddCharacter_Filtering', 58: 'PM_Char_ResetButtons', 59: 'PM_Prop_ResetButtons', 60: 'PM_Light_ResetButtons', 61: 'PM_Char_SnapCamera', 62: 'PM_Prop_SnapCamera', 63: 'PM_Light_SnapCamera', 64: 'PM_AddChar_Appearance', 65: 'PM_Char_EnableGravity', 66: 'PM_Prop_EnableGravity'},
+    'PhotomodeState': {0: 'PMS_TabSelection', 1: 'PMS_CharacterSelection', 2: 'PMS_PropSelection'},
+    'eGwintEffect': {0: 'GwintEffect_None', 7: 'GwintEffect_MeleeScorch', 8: 'GwintEffect_11thCard', 9: 'GwintEffect_ClearWeather', 10: 'GwintEffect_PickWeatherCard', 11: 'GwintEffect_PickRainCard', 12: 'GwintEffect_PickFogCard', 13: 'GwintEffect_PickFrostCard', 14: 'GwintEffect_View3EnemyCard', 15: 'GwintEffect_ResurectCard', 16: 'GwintEffect_ResurectFromEnemy', 17: 'GwintEffect_Bin2Pick1', 18: 'GwintEffect_MeleeHorn', 19: 'GwintEffect_RangedHorn', 20: 'GwintEffect_SiegeHorn', 21: 'GwintEffect_SiegeScorch', 22: 'GwintEffect_CounterKingAbility', 23: 'GwintEffect_Melee', 24: 'GwintEffect_Ranged', 25: 'GwintEffect_Siege', 26: 'GwintEffect_UnsummonDummy', 27: 'GwintEffect_Horn', 29: 'GwintEffect_Scorch', 30: 'GwintEffect_ClearSky', 31: 'GwintEffect_SummonClones', 32: 'GwintEffect_ImproveNeightbours', 33: 'GwintEffect_Nurse', 34: 'GwintEffect_Draw2', 35: 'GwintEffect_SameTypeMorale'},
+    'eGwintFaction': {0: 'GwintFaction_Neutral', 1: 'GwintFaction_NoMansLand', 2: 'GwintFaction_Nilfgaard', 3: 'GwintFaction_NothernKingdom', 4: 'GwintFaction_Scoiatael', 5: 'GwintFaction_Skellige'},
+    'eGwintType': {1: 'GwintType_Melee', 2: 'GwintType_Ranged', 4: 'GwintType_Siege', 8: 'GwintType_Creature', 16: 'GwintType_Weather', 128: 'GwintType_Hero'},
+    'eQuestType': {0: 'Story', 1: 'Chapter', 2: 'Side', 3: 'MonsterHunt', 4: 'TreasureHunt'},
+}
+
+
 class _Enums:
-    """Enum values back to names: the blob's own enums, then the game's."""
+    """Enum values back to names: the blob's own enums, then the game's, then the engine's."""
     def __init__(self, blob, vanilla):
         self.vanilla, self.local = vanilla, {}
         for name, members in blob["enums"]:
             v = vanilla.get(name)
             extends = bool(v) and not all(any(m == x for m, _ in members) for x in v.values())
-            nxt = (max(v) + 1) if extends else 0
+            hi = max(v) if extends else -1
             mp = {}
             for m, value in members:
-                if value != 0x7FFFFFFF:
-                    nxt = value
-                mp.setdefault(nxt, m)
-                nxt += 1
+                # an enum value without a number is one past the highest so far (the compiler's rule:
+                # UMID_NoFeedbackRequired after ... = 218793, ... = 10 is 218794, not 11)
+                val = value if value != 0x7FFFFFFF else hi + 1
+                hi = max(hi, val)
+                mp.setdefault(val, m)
             self.local[name] = mp
 
     def is_extension(self, name, members):
@@ -5598,7 +5641,7 @@ class _Enums:
         return bool(v) and not all(any(m == x for m, _ in members) for x in v.values())
 
     def find(self, enum_type, value):
-        for src in (self.local, self.vanilla):
+        for src in (self.local, self.vanilla, _ENGINE_ENUMS):
             mp = src.get(enum_type)
             if mp and value in mp:
                 return mp[value]
@@ -5615,8 +5658,9 @@ class _Stmt:
 class RsblobDecompiler:
     """One function's code back to WitcherScript statements (a port of W3 Mod Workbench's)."""
 
-    def __init__(self, blob, enums):
-        self.blob, self.enums = blob, enums
+    def __init__(self, blob, enums, sigs=None):
+        self.blob, self.enums, self.sigs = blob, enums, sigs
+        self.ctx_type = None
 
     # --- statements
     def body(self, func, depth):
@@ -5640,8 +5684,10 @@ class RsblobDecompiler:
         return lines
 
     def _statements(self):
-        out, line, switch_type = [], 0, None
+        out, line = [], 0
         code = self.code
+        label_type = {}                                  # each case label's switch type (switches nest)
+        by_rt = {c.rt: c for c in code}
         while self.pos < len(code):
             ins = code[self.pos]
             st = _Stmt("expr", ins.rt, line)
@@ -5682,15 +5728,23 @@ class RsblobDecompiler:
                 st.e = self._expr()
                 t = self.blob["types"]
                 switch_type = st.e.type or (t[ins.args[0]][0] if 0 <= ins.args[0] < len(t) else None)
+                at, seen = st.target, set()
+                while at in by_rt and by_rt[at].op == "SwitchLabel" and at not in seen:
+                    seen.add(at)
+                    label_type[at] = switch_type
+                    at = by_rt[at].rt + 3 + by_rt[at].args[0]
             elif op == "SwitchLabel":
                 self.pos += 1
                 st.kind, st.target, st.target2 = "case", ins.rt + 3 + ins.args[0], ins.rt_end + ins.args[1]
-                st.e = self._as_enum(switch_type, self._expr())
+                st.e = self._as_enum(label_type.get(ins.rt), self._expr())
             elif op == "SwitchDefault":
                 self.pos += 1
                 st.kind = "default"
             else:
                 st.e = self._expr()
+                if op in ("IntConst", "ShortConst", "ByteConst") and st.e.literal is not None:
+                    ret = self.func["ret"]                   # a lone enum constant as a statement (BTNS_Failed;)
+                    st.e = self._as_enum(ret[0]["type"] if ret else None, st.e)
             out.append(st)
         return out
 
@@ -5710,6 +5764,10 @@ class RsblobDecompiler:
 
     def _at(self, rt):
         return self.index.get(rt, -1)
+
+    def _op_at(self, rt):
+        ins = next((c for c in self.code if c.rt == rt), None)
+        return ins.op if ins is not None else None
 
     def _group_start(self, i):
         while i > 0 and self.stmts[i - 1].kind == "line":
@@ -5775,6 +5833,17 @@ class RsblobDecompiler:
                     if loop:
                         exit_, back = loop
                         step = self._prev(back, n + 1)
+                        empty = back - 1                 # for (i = 0; i < n; ): the missing step is a Nop
+                        while empty > n and S[empty].kind == "line":
+                            empty -= 1
+                        if empty > n and S[empty].kind == "nop" and self._op_at(S[empty].rt) == "Nop":
+                            lines += [f"{pad}for ({st.e.text}; {S[n].e.text}; )", pad + "{"]
+                            c = frozenset({S[empty].rt, self._group_start(empty), S[back].rt, self._group_start(back)})
+                            self._emit(lines, n + 1, empty, depth + 1, (S[n].target, c))
+                            lines.append(pad + "}")
+                            count += 1
+                            i = exit_
+                            continue
                         if step > n and S[step].kind == "expr" and S[step].line == st.line:
                             lines += [f"{pad}for ({st.e.text}; {S[n].e.text}; {S[step].e.text})", pad + "{"]
                             c = frozenset({S[step].rt, self._group_start(step), S[back].rt, self._group_start(back)})
@@ -5837,6 +5906,16 @@ class RsblobDecompiler:
                     count += 1
                     i = else_end
                     continue
+                if (kk > i and S[kk].kind == "jump" and S[kk].target == st.target and brk != S[kk].target
+                        and S[kk].target not in cont
+                        and not any(S[m].kind in ("case", "default", "switch") for m in range(i + 1, kk))):
+                    # an empty else: its jump is still in the code (CDPR's `else { }` with everything commented out)
+                    lines += [f"{pad}if ({st.e.text})", pad + "{"]
+                    self._emit(lines, i + 1, kk, depth + 1, ctx)
+                    lines += [pad + "}", pad + "else", pad + "{", pad + "}"]
+                    count += 1
+                    i = j
+                    continue
                 lines += [f"{pad}if ({st.e.text})", pad + "{"]
                 self._emit(lines, i + 1, j, depth + 1, ctx)
                 lines.append(pad + "}")
@@ -5867,20 +5946,47 @@ class RsblobDecompiler:
                         if S[q].kind == "jump" and S[q].target > S[default_at].rt:
                             found = self._at(S[q].target)
                         q += 1
+                    if found < 0:                         # every case returns; "default: break;" says where it ends
+                        q = self._next(default_at + 1, end)
+                        if q < end and S[q].kind == "jump" and S[q].target > S[q].rt:
+                            found = self._at(S[q].target)
+                        else:                                 # "default: ;" is a Nop and nothing else
+                            q = default_at + 1
+                            while q < end and S[q].kind == "line":
+                                q += 1
+                            if q < end and S[q].kind == "nop" and self._op_at(S[q].rt) == "Nop":
+                                found = q + 1
                     switch_end = found if default_at < found <= end else end
                 break_rt = S[switch_end].rt if switch_end < len(S) else self.func["runtime"]
                 inner = (break_rt, cont)
-                lines += [f"{pad}switch ({st.e.text})", pad + "{"]
-                l = 0
+                groups, l = [], 0
                 while l < len(physical):
                     run = l
                     while run + 1 < len(physical) and self._next(physical[run] + 1, physical[run + 1]) == physical[run + 1]:
                         run += 1
-                    for li in sorted(physical[l:run + 1], key=labels.index):
-                        lines.append(f"{pad}\tdefault:" if S[li].kind == "default" else f"{pad}\tcase {S[li].e.text}:")
+                    heads = [f"{pad}\tdefault:" if S[li].kind == "default" else f"{pad}\tcase {S[li].e.text}:"
+                             for li in physical[l:run + 1]]
                     body_end = physical[run + 1] if run + 1 < len(physical) else switch_end
-                    self._emit(lines, physical[run] + 1, body_end, depth + 2, inner)
+                    body = []
+                    wrote = self._emit(body, physical[run] + 1, body_end, depth + 2, inner)
+                    if not wrote and run + 1 >= len(physical):
+                        empty = any(S[x].kind == "nop" and self._op_at(S[x].rt) == "Nop"
+                                    for x in range(physical[run] + 1, body_end))
+                        body.append(f"{pad}\t\t;" if empty else f"{pad}\t\tbreak;")        # a label needs a statement before the closing brace
+                    groups.append((heads, body))
                     l = run + 1
+                # a long switch gets each case's body in braces, as CDPR writes them: without, the
+                # compiler's parser runs out of room on a switch of some thousand lines
+                braced = sum(len(b) for _h, b in groups) > 400
+                lines += [f"{pad}switch ({st.e.text})", pad + "{"]
+                for heads, body in groups:
+                    lines += heads
+                    if braced and body:
+                        lines.append(f"{pad}\t{{")
+                        lines += ["\t" + x if x else x for x in body]
+                        lines.append(f"{pad}\t}}")
+                    else:
+                        lines += body
                 lines.append(pad + "}")
                 count += 1
                 i = max(switch_end, i + 1)
@@ -5916,7 +6022,10 @@ class RsblobDecompiler:
         if op == "Nop":
             return _EMPTY
         if op in _SIMPLE_OPS:
-            return _Expr(_SIMPLE_OPS[op], P)
+            t = _SIMPLE_TYPES.get(op)
+            if op == "This" and self.func["cls"] is not None:
+                t = self.func["cls"]["name"]
+            return _Expr(_SIMPLE_OPS[op], P, type=t)
         if op == "IntOne":
             return self._int(1)
         if op == "IntZero":
@@ -5938,15 +6047,25 @@ class RsblobDecompiler:
             return _Expr(nm, P, type=self._member_type(a[1], nm))
         if op == "Parent":
             of = self._expr()
-            return _Expr("parent" if of.text == "this" else f"{self._wrap(of, P)}.parent", P)
+            cls = self.func["cls"]
+            t = cls["state_of"] if cls is not None and cls["is_state"] and of.text == "this" else None
+            return _Expr("parent" if of.text == "this" else f"{self._wrap(of, P)}.parent", P, type=t)
         if op == "Assign":
             l = self._expr()
             r = self._as_enum(l.type, self._expr())
             return _Expr(f"{l.text} = {r.text}", _P_ASSIGN)
         if op == "Context":
             obj = self._expr()
+            if (obj.text == "parent" and obj.type and self.pos < len(self.code)
+                    and self.code[self.pos].op == "VirtualFunc"):
+                # parent.F() calls its function directly; ((Machine)parent).F() goes through the virtual table
+                obj = _Expr(f"({obj.type})parent", _P_UNARY, type=obj.type, cast=True)
             self.member_next = True
+            self.ctx_type = obj.type
             m = self._expr()
+            self.ctx_type = None
+            if obj.text == "parent" and m.text.startswith("super."):   # a state's virtual_parent.F()
+                return _Expr(f"virtual_parent.{m.text[6:]}", P, type=m.type)
             return _Expr(f"{self._wrap(obj, P)}.{m.text}", P, type=m.type)
         if op == "StructMember":
             of = self._expr()
@@ -5955,29 +6074,62 @@ class RsblobDecompiler:
         if op == "FinalFunc":
             f = a[2]
             args = self._args()
-            if f == -1 and self.func["kind"] == "wrap":
-                return self._call("wrappedMethod", args)
+            if f == -1:                                  # the function of this one's name (itself, or the wrapped one)
+                return self._call("wrappedMethod" if self.func["kind"] == "wrap" else self.func["name"], args)
             if f <= 0:
                 return self._op_call(f, args)
             refs = self.blob["func_refs"]
             name, owner = refs[f - 1] if f - 1 < len(refs) else (f"func{f}", -1)
             prefix = ""
-            cls = self.func["cls"]
+            cls = self._owner_cls()
             types = self.blob["types"]
-            if (not member and owner >= 0 and cls is not None and name == self.func["name"]
-                    and owner < len(types) and types[owner][0] != cls["name"]):
-                prefix = "super."
-            return self._call(prefix + name, args)
+            sig = None
+            if self.sigs is not None:
+                sig = (self.sigs.lookup(types[owner][0], name) if 0 <= owner < len(types)
+                       else self.sigs.global_(name))
+            if (not member and owner >= 0 and cls is not None and owner < len(types) and types[owner][0] != cls["name"]
+                    and self._is_ancestor(types[owner][0], cls)
+                    and (name == self.func["name"] or any(f["name"] == name for f in cls["funcs"])
+                         or (sig is not None and not sig[2]))):
+                prefix = "super."                        # the parent's own version, called past any override
+            return self._typed_call(prefix + name, args, sig)
         if op == "VirtualFunc":
             nm = self._name(a[2])
-            return self._call("wrappedMethod" if nm == "@self" else nm, self._args())
+            own = self._owner_cls()
+            obj_type = self.ctx_type if member else (own["name"] if own is not None else None)
+            self.ctx_type = None
+            if nm == "@self":                           # a call to a function of the same name as this one
+                nm = "wrappedMethod" if self.func["kind"] == "wrap" else self.func["name"]
+                look = self.func["name"]
+            else:
+                look = nm
+            sig = self.sigs.lookup(obj_type, look) if self.sigs is not None and obj_type else None
+            if sig is None and self.sigs is not None:
+                sig = self.sigs.any_named(look)
+            return self._typed_call(nm, self._args(), sig)
         if op == "EntryFunc":
-            return self._call(self._name(a[1]), self._args())
+            nm = self._name(a[1])
+            if nm == "@self":                            # an entry function's wrapper calling the wrapped one
+                nm = "wrappedMethod" if self.func["kind"] == "wrap" else self.func["name"]
+            cls = self.func["cls"]
+            sig = None
+            if self.sigs is not None:
+                sig = (self.sigs.lookup(cls["name"] if cls is not None and not cls["is_state"] else
+                                        (cls["state_of"] if cls is not None else None), nm) or self.sigs.any_named(nm))
+            return self._typed_call(nm, self._args(), sig)
         if op == "VirtualParentFunc":
-            return self._call("super." + self._name(a[2]), self._args())
+            nm = self._name(a[2])
+            if nm == "@self":
+                nm = self.func["name"]
+            cls = self.func["cls"]
+            sig = None
+            if self.sigs is not None and cls is not None:
+                owner = cls["state_of"] if cls["is_state"] else cls["base"]
+                sig = self.sigs.lookup(owner, nm) or self.sigs.any_named(nm)
+            return self._typed_call("super." + nm, self._args(), sig)
         if op == "Conditional":
             c, t, f = self._expr(), self._expr(), self._expr()
-            return _Expr(f"({c.text} ? {t.text} : {f.text})", P)
+            return _Expr(f"({c.text} ? {t.text} : {f.text})", P, branches=(c, t, f))
         if op in ("TestEqual", "TestNotEqual"):
             x, y = self._expr(), self._expr()
             return self._binary(x, "==" if op == "TestEqual" else "!=", _P_EQ, y)
@@ -5990,13 +6142,11 @@ class RsblobDecompiler:
         if op == "Constructor":
             vals = []
             for _n in range(a[0]):
-                if self.pos < len(code) and code[self.pos].op == "StructMember":
-                    self.pos += 1
                 vals.append(self._expr().text)
             return _Expr(f"{self._type(a[1])}({', '.join(vals)})", P)
         raw = _OP[op]
         if _OP["ArrayClear"] <= raw <= _OP["ArrayElement"]:
-            return self._array(op)
+            return self._array(op, a)
         if op in ("MapClear", "MapSize", "MapContains", "MapErase", "MapElement", "MapKey"):
             m = self._wrap(self._expr(), P)
             if op == "MapClear":
@@ -6004,7 +6154,13 @@ class RsblobDecompiler:
             if op == "MapSize":
                 return _Expr(f"{m}.Size()", P)
             word = {"MapContains": "Contains", "MapErase": "Erase", "MapKey": "Key"}.get(op)
-            return _Expr(f"{m}.{word}({self._expr().text})" if word else f"{m}[{self._expr().text}]", P)
+            t = self.blob["types"]
+            full = t[a[0]][0] if a and 0 <= a[0] < len(t) else ""
+            key_t = full.split(",")[2] if full.startswith("map:") and full.count(",") >= 2 else None
+            k = self._expr()
+            if word in (None, "Contains", "Erase"):
+                k = self._as_enum(key_t, k)              # an enum key keeps its name
+            return _Expr(f"{m}.{word}({k.text})" if word else f"{m}[{k.text}]", P)
         if _OP["StaticArraySize"] <= raw <= _OP["StaticArrayElement"]:
             s = self._wrap(self._expr(), P)
             if op == "StaticArraySize":
@@ -6018,29 +6174,45 @@ class RsblobDecompiler:
         if op == "IntToEnum":
             e = self._expr()
             t = self._type(a[0])
-            if e.literal is not None:
-                c = self.enums.find(t, e.literal)
-                if c:
-                    return _Expr(c, P)
-            return e.with_(enum_type=t)
+            if e.literal is not None:                    # a number where an enum goes: the compiler converts it
+                return e.with_(enum_type=t, literal=None)
+            return _Expr(f"({t}){self._wrap(e, _P_UNARY)}", _P_UNARY, enum_type=t, cast=True)
         if op == "EnumToInt":
             e = self._expr()
             t = self._type(a[0])
-            c = self.enums.find(t, e.literal) if e.literal is not None else None
-            text = c if c else (f"({t}){e.literal}" if e.literal is not None else f"(int){self._wrap(e, _P_UNARY)}")
-            return _Expr(text, _P_UNARY, enum_type=t, inner=e)
+            named = self._as_enum(t, e) if e.literal is not None else e
+            c = named.text if named is not e else None
+            if e.literal is not None:
+                plain = _Expr(c or f"({t}){e.literal}", _P_PRIMARY if c else _P_UNARY, enum_type=t)
+            else:
+                plain = e
+            return _Expr(f"(int){self._wrap(plain, _P_UNARY)}", _P_UNARY, enum_type=t, inner=plain, cast=True)
         if op == "DynamicCast":
-            return _Expr(f"({self._type(a[0])}){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY)
+            to = self._type(a[0])
+            return _Expr(f"({to}){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True, type=to)
         if op in ("FloatToInt", "StringToInt", "BoolToInt"):
-            return _Expr(f"(int){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY)
+            return _Expr(f"(int){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True)
         if op in ("StringToFloat", "BoolToFloat"):
-            return _Expr(f"(float){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY)
+            return _Expr(f"(float){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True)
         if op in ("IntToByte", "FloatToByte", "StringToByte", "BoolToByte"):
-            return _Expr(f"(byte){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY)
-        if op in ("ByteToBool", "ByteToInt", "ByteToFloat", "ByteToString", "BoolToString", "IntToBool",
-                  "IntToFloat", "IntToString", "FloatToBool", "FloatToString", "NameToBool", "NameToString",
-                  "StringToBool", "ObjectToBool", "ObjectToString", "EnumToString"):
-            return self._expr()                          # conversions the compiler puts in by itself
+            return _Expr(f"(byte){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True)
+        if op == "EnumToString":
+            e = self._as_enum(self._type(a[0]), self._expr())
+            return _Expr(f"(string){self._wrap(e, _P_UNARY)}", _P_UNARY, cast=True)
+        to = {"ByteToInt": "int", "ByteToFloat": "float", "IntToFloat": "float", "ByteToString": "string",
+              "BoolToString": "string", "IntToString": "string", "FloatToString": "string", "NameToString": "string",
+              "ObjectToString": "string", "EnumToString": "string"}.get(op)
+        if to:                                           # written out: implicit only in some places (not in ==)
+            if op in ("BoolToString", "BoolToInt", "BoolToFloat", "BoolToByte") and self.pos < len(self.code) \
+                    and self.code[self.pos].op == "ObjectToBool":
+                self.pos += 1                            # (string)(bool)obj: the object's own bool, then text
+                e = self._expr()
+                return _Expr(f"({to})(bool){self._wrap(e, _P_UNARY)}", _P_UNARY, cast=True)
+            return _Expr(f"({to}){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True)
+        if op in ("ByteToBool", "IntToBool", "FloatToBool", "NameToBool", "StringToBool"):
+            return _Expr(f"(bool){self._wrap(self._expr(), _P_UNARY)}", _P_UNARY, cast=True)
+        if op == "ObjectToBool":
+            return self._expr()                          # if (obj): the compiler puts it in by itself
         raise ValueError(f"{op} can't appear inside an expression")
 
     def _var(self, idx, scope):
@@ -6052,6 +6224,10 @@ class RsblobDecompiler:
         if not 0 <= type_idx < len(t):
             return None
         owner = t[type_idx][0]
+        if self.sigs is not None:
+            found = self.sigs.prop_type(owner, name)
+            if found:
+                return found
         for group in ("classes", "structs"):
             for c in self.blob[group]:
                 if c["name"] == owner:
@@ -6061,6 +6237,10 @@ class RsblobDecompiler:
         return next((f["type"] for f in self.blob["added_fields"] if f["owner"] == owner and f["name"] == name), None)
 
     def _as_enum(self, type_, e):
+        if type_ is not None and e.branches is not None:     # cond ? AIM_None : AIM_Immortal
+            c, t, f = e.branches
+            t, f = self._as_enum(type_, t), self._as_enum(type_, f)
+            return e.with_(text=f"({c.text} ? {t.text} : {f.text})", branches=(c, t, f))
         if type_ is not None and e.literal is not None:
             c = self.enums.find(type_, e.literal)
             if c:
@@ -6084,6 +6264,60 @@ class RsblobDecompiler:
             out.append(self._expr())
         return out
 
+    def _owner_cls(self):
+        """The class a function is in: its own, or the game's class an annotation names (@replaceMethod(C))."""
+        c = self.func["cls"]
+        o = self.func.get("owner")
+        if c is not None or not o or self.sigs is None:
+            return c
+        return self.sigs.classes.get(o) or {"name": o, "base": self.sigs.van_props.get(o, ("", {}))[0],
+                                             "is_state": False, "state_of": "", "funcs": []}
+
+    def _is_ancestor(self, name, cls):
+        """Is name one of cls's parent classes (not a state's machine)? A state's parent states are
+        compiled as <Machine>State<Name> (CNewNPCStateBase for state Base in CNewNPC)."""
+        if cls.get("is_state"):
+            if name == "CScriptableState":                # every state's own root
+                return True
+            machines, m = [], cls["state_of"]               # the state's machine and the machines it extends
+            while m and m not in machines:
+                machines.append(m)
+                c = self.sigs.classes.get(m) if self.sigs is not None else None
+                m = (c["base"] if c is not None else
+                     (self.sigs.van_props.get(m, ("", {}))[0] if self.sigs is not None else ""))
+            if name in (f"{mm}State{cls['name']}" for mm in machines[1:]):
+                return True                                 # same-named state of a parent machine (implicit base)
+            seen, base = set(), cls.get("base") or ""
+            while base and base not in seen:
+                if name == base or name in (f"{mm}State{base}" for mm in machines):
+                    return True
+                seen.add(base)
+                nxt = next((c for mm in machines for c in self.blob["classes"]
+                            if c["is_state"] and c["name"] == base and c["state_of"] == mm), None)
+                base = nxt["base"] if nxt is not None else ""
+            return False
+        seen, base = set(), cls.get("base") or ""
+        while base and base not in seen:
+            if base == name:
+                return True
+            seen.add(base)
+            nxt = self.sigs.classes.get(base) if self.sigs is not None else None
+            base = (nxt["base"] if nxt is not None else
+                    (self.sigs.van_props.get(base, ("", {}))[0] if self.sigs is not None else ""))
+        return False
+
+    def _typed_call(self, name, args, sig):
+        """A call with what's known of the function: an enum value passed as a number gets its name
+        (scripts write BCS_Vitality, which compiles differently from 1), and the result its type."""
+        if sig is None:
+            return self._call(name, args)
+        params, ret = sig[0], sig[1]
+        args = [self._as_enum(params[i], e) if i < len(params) and params[i] and params[i] in self.sigs.enums else e
+                for i, e in enumerate(args)]
+        out = self._call(name, args)
+        out.type = ret or None
+        return out
+
     @staticmethod
     def _call(name, args):
         used = len(args)
@@ -6097,25 +6331,26 @@ class RsblobDecompiler:
             return _Expr(f"{name}({', '.join(x.text for x in args)})", _P_PRIMARY)
         sym, prec = kind
         if len(args) == 1:
-            return _Expr(f"{sym}{self._wrap(args[0], _P_UNARY)}", _P_UNARY)
+            inner = f"({args[0].text})" if args[0].prec <= _P_UNARY else args[0].text
+            return _Expr(f"{sym}{inner}", _P_UNARY)
         return self._binary(args[0], sym, prec, args[1])
 
     def _binary(self, x, sym, prec, y):
         # enum == enum compiles to (int)a == (int)b: shown the way it was written
         if x.enum_type is not None and x.enum_type == y.enum_type and x.inner is not None and y.inner is not None:
-            x = x.inner if x.inner.literal is None else x
-            y = y.inner if y.inner.literal is None else y
+            x, y = x.inner, y.inner
         if prec == _P_ASSIGN:
             return _Expr(f"{x.text} {sym} {y.text}", prec)
         left = self._wrap(x, prec)
         right = f"({y.text})" if y.prec <= prec else y.text
-        if sym in ("&&", "||") and y.prec == prec and sym in y.text:
-            right = y.text                               # && and || chains read flat
         return _Expr(f"{left} {sym} {right}", prec)
 
-    def _array(self, op):
+    def _array(self, op, a=()):
         arr = self._wrap(self._expr(), _P_PRIMARY)
         P = _P_PRIMARY
+        t = self.blob["types"]
+        full = t[a[0]][0] if a and 0 <= a[0] < len(t) else ""
+        elem = full[full.rfind(",") + 1:] if full.startswith("array:") else None
         if op == "ArrayClear":
             return _Expr(f"{arr}.Clear()", P)
         if op == "ArraySize":
@@ -6125,31 +6360,169 @@ class RsblobDecompiler:
         if op == "ArrayLast":
             return _Expr(f"{arr}.Last()", P)
         if op == "ArrayInsert":
-            at, value = self._expr(), self._expr()
+            at, value = self._expr(), self._as_enum(elem, self._expr())
             return _Expr(f"{arr}.Insert({at.text}, {value.text})", P)
         word = {"ArrayResize": "Resize", "ArrayGrow": "Grow", "ArrayFindFirst": "FindFirst",
                 "ArrayFindFirstFast": "FindFirst", "ArrayFindLast": "FindLast", "ArrayFindLastFast": "FindLast",
                 "ArrayContains": "Contains", "ArrayContainsFast": "Contains", "ArrayPushBack": "PushBack",
                 "ArrayRemove": "Remove", "ArrayRemoveFast": "Remove", "ArrayErase": "Erase",
-                "ArrayEraseFast": "Erase"}.get(op)
-        one = self._expr().text
-        return _Expr(f"{arr}.{word}({one})" if word else f"{arr}[{one}]", P)
+                "ArrayEraseFast": "EraseFast"}.get(op)            # EraseFast is a function of its own
+        plain_var = self.pos < len(self.code) and self.code[self.pos].op in ("LocalVar", "ParamVar", "ObjectVar")
+        one = self._expr()
+        if word in ("PushBack", "Contains", "FindFirst", "FindLast", "Remove"):
+            one = self._as_enum(elem, one)
+        if (op in ("ArrayRemove", "ArrayContains", "ArrayFindFirst", "ArrayFindLast") and plain_var
+                and elem and elem.startswith("handle:")):
+            one = _Expr(f"({_ws_type(elem)}){one.text}", _P_UNARY)   # a variable gets the fast one unless cast
+        if not word:
+            return _Expr(f"{arr}[{one.text}]", P, type=elem)
+        return _Expr(f"{arr}.{word}({one.text})", P)
 
 
 # flags (ScriptWriter's)
 _F_IMPORT, _F_FINAL, _F_EVENT, _F_LATENT, _F_ENTRY, _F_EXEC, _F_TIMER, _F_QUEST, _F_PRIVATE, _F_PROTECTED = \
     0x1, 0x10, 0x20, 0x40, 0x80, 0x100, 0x400, 0x1000, 0x4000, 0x8000
+_F_STORYSCENE, _F_CLEANUP, _F_REWARD = 0x800, 0x2000, 0x20000      # 0x2 global, 0x10000 public: set by the compiler
+_F_NO_BODY = 0x200                                       # "function F();": declared, no body (set by the compiler)
 _V_EDITABLE, _V_CONST, _V_IMPORT, _V_SAVED, _V_PRIVATE, _V_PROTECTED = 0x1, 0x2, 0x4000, 0x8000, 0x10000, 0x20000
+_V_INLINED, _V_AUTOBIND, _V_OPTIONAL = 0x4, 0x8, 0x100000     # 0x20, 0x40000, 0x80000: set by the compiler
+
+
+def _var_line(p):
+    """A property's declaration: "private saved var x : int;", or an autobind with what it binds to."""
+    if p["flags"] & _V_AUTOBIND:
+        mods = _var_mods(p["flags"] & ~(_V_EDITABLE | _V_INLINED | _V_SAVED | _V_CONST))
+        bind = p.get("bind") or "$single"
+        target = "single" if bind == "$single" else _quote(bind)
+        return f"{mods}{'optional ' if p['flags'] & _V_OPTIONAL else ''}autobind {p['name']} : {_ws_type(p['type'])} = {target};"
+    return f"{_var_mods(p['flags'])}var {p['name']} : {_ws_type(p['type'])};"
 _P_OUT, _P_OPTIONAL = 0x200, 0x400
-_C_IMPORT, _C_STATEMACHINE = 0x2, 0x400
+_C_ABSTRACT, _C_IMPORT, _C_STATEMACHINE = 0x1, 0x2, 0x400
+_S_IMPORT = 0x2                                         # a struct the engine defines
 
 
 def _var_mods(flags):
-    s = "private " if flags & _V_PRIVATE else "protected " if flags & _V_PROTECTED else ""
-    for bit, word in ((_V_IMPORT, "import "), (_V_EDITABLE, "editable "), (_V_SAVED, "saved "), (_V_CONST, "const ")):
+    s = "import " if flags & _V_IMPORT else ""                  # first: the compiler wants "import private var"
+    s += "private " if flags & _V_PRIVATE else "protected " if flags & _V_PROTECTED else ""
+    for bit, word in ((_V_EDITABLE, "editable "), (_V_INLINED, "inlined "), (_V_SAVED, "saved "), (_V_CONST, "const ")):
         if flags & bit:
             s += word
     return s
+
+
+RSB_DRIFT_KEPT = "rsbdrift1"   # what rsblob_drift keeps in scans.json, with the game scripts it was checked against
+_SCRIPTS_SIG = {}
+
+
+def _scripts_sig(scripts_dir):
+    """A fingerprint of a scripts folder (every file's path, size and time), once per session."""
+    key = str(scripts_dir or "")
+    hit = _SCRIPTS_SIG.get(key)
+    if hit is None:
+        rows = []
+        if scripts_dir and os.path.isdir(key):
+            for dp, _dn, files in os.walk(key):
+                for f in files:
+                    if f.lower().endswith(".ws"):
+                        try:
+                            st = os.stat(os.path.join(dp, f))
+                        except OSError:
+                            continue
+                        rows.append((os.path.join(dp, f), st.st_size, st.st_mtime_ns))
+        hit = _SCRIPTS_SIG[key] = hashlib.sha1(repr(sorted(rows)).encode()).hexdigest()
+    return hit
+
+
+def _drift_type(t):
+    return _ws_type(t or "").replace(" ", "").lower()
+
+
+def _rsblob_drift(blob, scripts_dir):
+    """What in a precompiled.rsblob was built against other game scripts than these: a @wrapMethod or
+    @replaceMethod whose parameters aren't the game function's now ('wrap' / 'replace'), and calls to
+    the game's functions with another number of arguments than they take now ('call': a blob passes
+    every parameter, an omitted optional one as an empty slot, so the count is the function's as it
+    was when the blob was built: Brothers in Arms, built when AddAnItem had six, against five).
+    [{'what', 'shown' (Class.Function), 'mod' (the blob's count or parameters), 'game' (the game's),
+    'in' ([the blob's functions it's in], for calls)}], each one once."""
+    sigs = _Sigs(blob, scripts_dir)
+    van = sigs.vanilla
+    van_owner = {id(t): c for c, funcs in van.items() for t in funcs.values()}   # whose function a signature is
+    out, seen = [], {}
+
+    def add(rec):
+        key = (rec["what"], rec["shown"].lower(), str(rec["mod"]))
+        if key not in seen:
+            seen[key] = rec
+            out.append(rec)
+        elif rec["in"] and rec["in"][0] not in seen[key]["in"]:
+            seen[key]["in"].append(rec["in"][0])
+
+    def game_fn(cls, name):
+        c, chain = cls, set()
+        while c and c not in chain:
+            chain.add(c)
+            f = van.get(c, {}).get(name)
+            if f is not None:
+                return f
+            c = sigs.van_props.get(c, ("", {}))[0]
+        return None
+    # wrappers and replacements: the same parameters as the game's function, or they don't fit it
+    for f in blob["wrapped"] + blob["replaced"] + blob["replaced_globals"]:
+        g = game_fn(f["owner"], f["name"]) if f["owner"] else van[""].get(f["name"])
+        if g is None:
+            continue                                     # not the game's (compile_breaks, or another mod's)
+        mine = [_drift_type(p["type"]) for p in f["params"]]
+        theirs = [_drift_type(t) for t in g[0]]
+        if mine != theirs:
+            shown = f"{f['owner']}.{f['name']}" if f["owner"] else f["name"]
+            add({"what": "wrap" if f["kind"] == "wrap" else "replace", "shown": shown,
+                 "mod": [_ws_type(p["type"]) for p in f["params"]], "game": [_ws_type(t) for t in g[0]], "in": []})
+
+    class Watch(RsblobDecompiler):
+        def _typed_call(self, name, args, sig):
+            if (sig is not None and id(sig) in van_owner and len(args) != len(sig[0])
+                    and name != "wrappedMethod"):                # a wrapper's own call: the 'wrap' line says it
+                where = self.func
+                owner = where["cls"]["name"] if where["cls"] is not None else where.get("owner") or ""
+                bare = name[6:] if name.startswith("super.") else name
+                cls = van_owner[id(sig)]
+                add({"what": "call", "shown": f"{cls}.{bare}" if cls else bare,
+                     "mod": len(args), "game": len(sig[0]),
+                     "in": [f"{owner}.{where['name']}" if owner else where["name"]]})
+            return super()._typed_call(name, args, sig)
+    dec = Watch(blob, _Enums(blob, _vanilla_enums(scripts_dir)), sigs)
+    for f in ([f for c in blob["classes"] for f in c["funcs"]] + blob["globals"] + blob["replaced_globals"]
+              + blob["replaced"] + blob["added"] + blob["wrapped"]):
+        if f["code"]:
+            try:
+                dec.body(f, 1)
+            except (ValueError, IndexError, KeyError, struct.error):
+                continue
+    return out
+
+
+def rsblob_drift(path, scripts_dir, kept_only=False):
+    """_rsblob_drift for a precompiled.rsblob file against the game's scripts, kept between starts
+    (scans.json) while neither the file nor the game's scripts change. [] when it can't be read;
+    with kept_only, None when it isn't worked out yet (the first time takes a few seconds: the
+    game's scripts are read for every function's parameters)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    gsig = _scripts_sig(scripts_dir)
+    kept = KEPT.get(RSB_DRIFT_KEPT, str(path), st)
+    if isinstance(kept, list) and len(kept) == 2 and kept[0] == gsig and isinstance(kept[1], list):
+        return kept[1]
+    if kept_only:
+        return None
+    try:
+        out = _rsblob_drift(rsblob_parse(Path(path).read_bytes()), scripts_dir)
+    except (OSError, ValueError, IndexError, KeyError, struct.error):
+        out = []                                         # kept too, so it isn't tried again and again
+    KEPT.put(RSB_DRIFT_KEPT, str(path), st, [gsig, out])
+    return out
 
 
 def rsblob_source(blob, scripts_dir=None, label=""):
@@ -6157,7 +6530,7 @@ def rsblob_source(blob, scripts_dir=None, label=""):
     (text, {('class' or '', 'function') lower: line number, 1-based}). Comments and formatting
     aren't kept in compiled scripts; enum values are named from the blob and the game's scripts."""
     enums = _Enums(blob, _vanilla_enums(scripts_dir))
-    dec = RsblobDecompiler(blob, enums)
+    dec = RsblobDecompiler(blob, enums, _Sigs(blob, scripts_dir))
     out, where = [], {}
     out.append(f"// {label}: decompiled" if label else "// decompiled")
     out.append(f"// Compiled with REDkit build {blob['build']} ({blob['configuration']}, {blob['platform']}). "
@@ -6166,23 +6539,34 @@ def rsblob_source(blob, scripts_dir=None, label=""):
 
     def function(f, depth, owner_for_key):
         pad = "\t" * depth
-        ann = {"add": f"@addMethod({f['owner']})", "wrap": f"@wrapMethod({f['owner']})",
-               "replace": f"@replaceMethod({f['owner']})", "replace_global": "@replaceMethod()"}.get(f["kind"])
+        # a global function's annotation names no class and has no brackets: "@wrapMethod function F()"
+        of = f"({f['owner']})" if f["owner"] else ""
+        ann = {"add": f"@addMethod{of}", "wrap": f"@wrapMethod{of}",
+               "replace": f"@replaceMethod{of}", "replace_global": "@replaceMethod"}.get(f["kind"])
         where.setdefault((owner_for_key.lower(), f["name"].lower()), len(out) + 1)
         if ann:
             out.append(pad + ann)
         fl = f["flags"]
-        mods = "private " if fl & _F_PRIVATE else "protected " if fl & _F_PROTECTED else ""
-        for bit, word in ((_F_IMPORT, "import "), (_F_FINAL, "final "), (_F_ENTRY, "entry "), (_F_LATENT, "latent "),
-                          (_F_EXEC, "exec "), (_F_QUEST, "quest "), (_F_TIMER, "timer ")):
+        if f["kind"] == "wrap":                          # a wrapper takes the wrapped function's specifiers;
+            fl &= ~(_F_IMPORT | _F_PRIVATE | _F_PROTECTED | _F_FINAL | _F_ENTRY | _F_LATENT | _F_EXEC | _F_QUEST
+                    | _F_TIMER | _F_STORYSCENE | _F_CLEANUP | _F_REWARD | _F_EVENT)   # writing them is an error
+        mods = "import " if fl & _F_IMPORT else ""              # first: "import private final function"
+        mods += "private " if fl & _F_PRIVATE else "protected " if fl & _F_PROTECTED else ""
+        for bit, word in ((_F_FINAL, "final "), (_F_ENTRY, "entry "), (_F_LATENT, "latent "),
+                          (_F_EXEC, "exec "), (_F_QUEST, "quest "), (_F_TIMER, "timer "), (_F_STORYSCENE, "storyscene "),
+                          (_F_CLEANUP, "cleanup "), (_F_REWARD, "reward ")):
             if fl & bit:
                 mods += word
-        mods += "event " if fl & _F_EVENT and not ann else "function "
+        # an added event says so (its flags come from it); a replacement takes the replaced one's, as a wrapper does
+        mods += "event " if fl & _F_EVENT and f["kind"] in ("method", "global", "add") else "function "
         params = ", ".join(("out " if p["flags"] & _P_OUT else "") + ("optional " if p["flags"] & _P_OPTIONAL else "")
                            + f"{p['name']} : {_ws_type(p['type'])}" for p in f["params"])
         ret = f" : {_ws_type(f['ret'][0]['type'])}" if f["ret"] else ""
         head = f"{pad}{mods}{f['name']}({params}){ret}"
-        if not f["code"] or fl & _F_IMPORT:
+        if not fl & (_F_IMPORT | _F_NO_BODY) and not f["code"] and not f["locals"]:
+            out.extend([head, pad + "{", pad + "}", ""])  # an empty body, not a bare declaration
+            return
+        if fl & _F_IMPORT or (not f["code"] and not f["locals"]):
             out.append(head + ";")
             out.append("")
             return
@@ -6193,16 +6577,37 @@ def rsblob_source(blob, scripts_dir=None, label=""):
         if f["locals"]:
             out.append("")
         try:
-            body = dec.body(f, depth + 1)
+            body = dec.body(f, depth + 1) if f["code"] else []
         except (ValueError, IndexError, KeyError, struct.error) as e:
             body = [f"{pad}\t// This function couldn't be decompiled: {e}"]
         out.extend(body)
         out.append(pad + "}")
         out.append("")
 
-    def defaults(ds, props):
+    by_name = {}
+    for c in blob["classes"]:
+        by_name.setdefault((c["name"], c["state_of"] if c["is_state"] else ""), c)
+        by_name.setdefault((c["name"], ""), c)
+
+    def prop_type(cls, prop):
+        """A default's property type: its own, else from the class it's inherited from (in the blob or
+        the game's scripts), else a property the engine itself declares."""
+        seen = set()
+        while cls is not None and id(cls) not in seen:
+            seen.add(id(cls))
+            t = next((p["type"] for p in cls["props"] if p["name"] == prop), "")
+            if t:
+                return t
+            base = cls.get("base") or ""
+            nxt = by_name.get((base, cls.get("state_of") or "")) or by_name.get((base, ""))
+            if nxt is None and base:
+                return _vanilla_prop_type(scripts_dir, base, prop)
+            cls = nxt
+        return _NATIVE_PROPS.get(prop, "")
+
+    def defaults(ds, props, cls=None):
         for prop, value, kids in ds:
-            t = next((p["type"] for p in props if p["name"] == prop), "")
+            t = next((p["type"] for p in props if p["name"] == prop), "") or (prop_type(cls, prop) if cls else "")
             if not kids:
                 out.append(f"\tdefault {prop} = {_default_value(t, value)};")
             else:
@@ -6219,20 +6624,21 @@ def rsblob_source(blob, scripts_dir=None, label=""):
         out.extend([f"\t{m}," if v == 0x7FFFFFFF else f"\t{m} = {v}," for m, v in members])
         out.extend(["}", ""])
     for s in blob["structs"]:
-        out.extend([f"struct {s['name']}", "{"])
-        out.extend([f"\t{_var_mods(p['flags'])}var {p['name']} : {_ws_type(p['type'])};" for p in s["props"]])
+        out.extend([("import " if s["flags"] & _S_IMPORT else "") + f"struct {s['name']}", "{"])
+        out.extend([f"\t{_var_line(p)}" for p in s["props"]])
         defaults(s["defaults"], s["props"])
         out.extend(["}", ""])
 
     def write_class(c):
+        mods = ("import " if c["flags"] & _C_IMPORT else "") + ("statemachine " if c["flags"] & _C_STATEMACHINE else "") \
+            + ("abstract " if c["flags"] & _C_ABSTRACT else "")
         if c["is_state"]:
-            out.append(f"state {c['name']} in {c['state_of']}" + (f" extends {c['base']}" if c["base"] else ""))
+            out.append(f"{mods}state {c['name']} in {c['state_of']}" + (f" extends {c['base']}" if c["base"] else ""))
         else:
-            mods = ("import " if c["flags"] & _C_IMPORT else "") + ("statemachine " if c["flags"] & _C_STATEMACHINE else "")
             out.append(f"{mods}class {c['name']}" + (f" extends {c['base']}" if c["base"] else ""))
         out.append("{")
-        out.extend([f"\t{_var_mods(p['flags'])}var {p['name']} : {_ws_type(p['type'])};" for p in c["props"]])
-        defaults(c["defaults"], c["props"])
+        out.extend([f"\t{_var_line(p)}" for p in c["props"]])
+        defaults(c["defaults"], c["props"], c)
         if c["props"] or c["defaults"]:
             out.append("")
         for f in c["funcs"]:
@@ -6266,6 +6672,234 @@ def rsblob_source(blob, scripts_dir=None, label=""):
     while out and not out[-1]:
         out.pop()
     return "\n".join(out) + "\n", where
+
+
+_SIMPLE_TYPES = {"This": None, "TheGame": "CR4Game", "ThePlayer": "CR4Player", "TheCamera": "CCamera",
+                 "TheSound": "CScriptSoundSystem", "TheTimer": "CTimerScriptKeyword", "TheInput": "CInputManager",
+                 "TheTelemetry": "CR4TelemetryScriptProxy", "TheHud": "CR4ScriptedHud", "TheDebug": "CDebugAttributesManager"}
+_FUNC_DECL_RE = re.compile(r"(?m)^[ \t]*((?:[a-z]+[ \t]+)*)(?:function|event)\s+(\w+)\s*\(([^)]*)\)\s*(?::\s*([\w<>:]+))?")
+_VANILLA_SIGS = {}
+
+
+def _ws_engine_type(t):
+    t = t.strip()
+    m = re.fullmatch(r"array\s*<\s*(.+)\s*>", t)
+    if m:
+        return "array:" + _ws_engine_type(m.group(1))
+    return _WS_TO_ENGINE.get(t, t)
+
+
+def _parse_params(text):
+    """'a, b : CEntity, optional c : int' -> ['CEntity', 'CEntity', 'Int32']"""
+    out, names = [], 0
+    for part in text.split(","):
+        if ":" in part:
+            names += 1
+            out += [_ws_engine_type(part.split(":", 1)[1])] * names
+            names = 0
+        elif part.strip():
+            names += 1
+    return out
+
+
+def _vanilla_sigs(scripts_dir):
+    """{class or '': {function: ([param types], return type)}} from the game's own scripts."""
+    key = str(scripts_dir or "")
+    hit = _VANILLA_SIGS.get(key)
+    if hit is None:
+        hit = {"": {}}
+        if scripts_dir and Path(scripts_dir).is_dir():
+            for dp, _dn, files in os.walk(scripts_dir):
+                for f in files:
+                    if not f.lower().endswith(".ws"):
+                        continue
+                    text = _script_text(Path(dp, f))
+                    spans = []
+                    heads = [(m, m.group(1)) for m in _CLASS_HEAD_RE.finditer(text)]
+                    # a state's functions belong to its class, named as the compiler names it
+                    # (CR4PlayerStateCombat), not to the global functions
+                    heads += [(m, f"{m.group(2)}State{m.group(1)}") for m in _STATE_HEAD_RE.finditer(text)]
+                    for m, owner in heads:
+                        depth, i = 1, m.end()
+                        while i < len(text) and depth:
+                            depth += (text[i] == "{") - (text[i] == "}")
+                            i += 1
+                        spans.append((m.end(), i, owner))
+                        funcs = hit.setdefault(owner, {})
+                        for fm in _FUNC_DECL_RE.finditer(text, m.end(), i):
+                            funcs.setdefault(fm.group(2), (_parse_params(fm.group(3)), _ws_engine_type(fm.group(4) or ""),
+                                                           "final" in fm.group(1).split()))
+                    for fm in _FUNC_DECL_RE.finditer(text):
+                        if not any(a <= fm.start() < b for a, b, _c in spans):
+                            hit[""].setdefault(fm.group(2), (_parse_params(fm.group(3)), _ws_engine_type(fm.group(4) or ""),
+                                                             "final" in fm.group(1).split()))
+        _VANILLA_SIGS[key] = hit
+    return hit
+
+
+class _EnumSet(set):
+    """Enum type names: those known, and any plain type that isn't built in (an int literal going
+    into a struct or a class can't happen, so it's harmless there)."""
+    BUILTIN = {"Bool", "Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Int64", "Uint64", "Float", "Double",
+               "String", "CName", ""}
+
+    def __contains__(self, t):
+        return bool(t) and (set.__contains__(self, t) or (":" not in t and t not in self.BUILTIN))
+
+
+class _Sigs:
+    """What a called function takes and gives: the blob's own classes first, then the game's scripts,
+    through each class's parents (and a state's machine)."""
+    def __init__(self, blob, scripts_dir):
+        self.blob, self.vanilla = blob, _vanilla_sigs(scripts_dir)
+        self.van_props = _vanilla_props(scripts_dir)
+        self.classes = {}
+        for c in blob["classes"]:
+            self.classes.setdefault(c["name"], c)
+        for c in blob["classes"]:
+            if c["is_state"]:
+                self.classes[f"{c['state_of']}State{c['name']}"] = c      # how the compiler names a state
+        self.structs = {s["name"]: s for s in blob["structs"]}
+        self.globals = {f["name"]: f for f in blob["globals"] + blob["replaced_globals"]}
+        self.enums = _EnumSet({n for n, k in blob["types"] if k == 1} | {n for n, _m in blob["enums"]}
+                              | set(_vanilla_enums(scripts_dir)))
+        self.added = {}                                  # @addMethod: functions a patch gives the game's classes
+        for f in blob.get("added") or []:
+            self.added.setdefault(f["owner"], {}).setdefault(f["name"], f)
+        self.added_fields = {}
+        for p in blob.get("added_fields") or []:
+            self.added_fields.setdefault(p["owner"], {}).setdefault(p["name"], p["type"])
+        self.by_name = {}                                # every definition of a function name, for a lookup that fails
+        for f in blob.get("added") or []:
+            self.by_name.setdefault(f["name"], []).append([p["type"] for p in f["params"]])
+        for c in blob["classes"]:
+            for f in c["funcs"]:
+                self.by_name.setdefault(f["name"], []).append([p["type"] for p in f["params"]])
+        for cls, funcs in self.vanilla.items():
+            for nm, sig in funcs.items():
+                self.by_name.setdefault(nm, []).append(sig[0])
+
+    def any_named(self, name):
+        """A function only known by name (its object's type unknown): the parameter types all its
+        definitions agree on, or None where they differ."""
+        defs = self.by_name.get(name) or []
+        if not defs:
+            return None
+        out = []
+        for i in range(max(len(d) for d in defs)):
+            seen = {d[i] if i < len(d) else None for d in defs}
+            out.append(seen.pop() if len(seen) == 1 else None)
+        return out, "", True
+
+    @staticmethod
+    def _plain(t):
+        t = t or ""
+        for p in ("handle:", "soft:", "whandle:"):
+            if t.startswith(p):
+                t = t[len(p):]
+        return t
+
+    def lookup(self, cls, name):
+        cls, seen = self._plain(cls), set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            c = self.classes.get(cls)
+            f = self.added.get(cls, {}).get(name)
+            if f is not None:
+                return ([p["type"] for p in f["params"]], (f["ret"][0]["type"] if f["ret"] else ""),
+                        bool(f["flags"] & _F_FINAL))
+            if c is not None:
+                f = next((f for f in c["funcs"] if f["name"] == name), None)
+                if f is not None:
+                    return ([p["type"] for p in f["params"]], (f["ret"][0]["type"] if f["ret"] else ""),
+                            bool(f["flags"] & _F_FINAL))
+                nxt = c["base"] or (c["state_of"] if c["is_state"] else "")
+            else:
+                v = self.vanilla.get(cls, {})
+                if name in v:
+                    return v[name]
+                nxt = self.van_props.get(cls, ("", {}))[0]
+            cls = nxt
+        return None
+
+    def prop_type(self, cls, prop):
+        """A property's type through the class's parents (the blob's, then the game's scripts)."""
+        cls, seen = self._plain(cls), set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            if prop in self.added_fields.get(cls, {}):
+                return self.added_fields[cls][prop]
+            c = self.classes.get(cls) or self.structs.get(cls)
+            if c is not None:
+                t = next((p["type"] for p in c["props"] if p["name"] == prop), "")
+                if t:
+                    return t
+                cls = c.get("base") or ""
+                if c.get("is_state") and cls:
+                    cls = f"{c['state_of']}State{cls}" if f"{c['state_of']}State{cls}" in self.classes else cls
+            else:
+                base, props = self.van_props.get(cls, ("", {}))
+                if prop in props:
+                    return props[prop]
+                cls = base
+        return None
+
+    def global_(self, name):
+        f = self.globals.get(name)
+        if f is not None:
+            return [p["type"] for p in f["params"]], (f["ret"][0]["type"] if f["ret"] else ""), False
+        return self.vanilla[""].get(name)
+
+
+_NATIVE_PROPS = {"autoState": "CName", "onTriggerEnteredScriptEvent": "CName", "onTriggerExitedScriptEvent": "CName"}
+_WS_TO_ENGINE = {"int": "Int32", "float": "Float", "bool": "Bool", "string": "String", "name": "CName", "byte": "Uint8",
+                 "Uint64": "Uint64"}
+_VANILLA_PROPS = {}
+_STATE_HEAD_RE = re.compile(r"\bstate\s+(\w+)\s+in\s+(\w+)(?:\s+extends\s+\w+)?\s*\{")
+_CLASS_HEAD_RE = re.compile(r"\b(?:class|struct)\s+(\w+)(?:\s+in\s+\w+)?(?:\s+extends\s+(\w+))?\s*\{")
+_VAR_DECL_RE = re.compile(r"\bvar\s+([\w\s,]+?)\s*:\s*([\w<>, ]+?)\s*;")
+
+
+def _vanilla_props(scripts_dir):
+    """{class: (base, {property: engine type})} from the game's own scripts, read once per session."""
+    key = str(scripts_dir or "")
+    hit = _VANILLA_PROPS.get(key)
+    if hit is None:
+        hit = {}
+        if scripts_dir and Path(scripts_dir).is_dir():
+            for dp, _dn, files in os.walk(scripts_dir):
+                for f in files:
+                    if not f.lower().endswith(".ws"):
+                        continue
+                    text = _script_text(Path(dp, f))
+                    for m in _CLASS_HEAD_RE.finditer(text):
+                        depth, i, body = 1, m.end(), []
+                        while i < len(text) and depth:
+                            ch = text[i]
+                            depth += (ch == "{") - (ch == "}")
+                            if depth == 1 or (depth == 2 and ch == "{"):
+                                body.append(ch if depth == 1 else " ")
+                            i += 1
+                        props = {}
+                        for v in _VAR_DECL_RE.finditer("".join(body)):
+                            t = v.group(2).strip()
+                            for n in v.group(1).split(","):
+                                if n.strip():
+                                    props[n.strip()] = _WS_TO_ENGINE.get(t, t)
+                        hit.setdefault(m.group(1), (m.group(2) or "", props))
+        _VANILLA_PROPS[key] = hit
+    return hit
+
+
+def _vanilla_prop_type(scripts_dir, cls, prop):
+    known, seen = _vanilla_props(scripts_dir), set()
+    while cls and cls not in seen:
+        seen.add(cls)
+        base, props = known.get(cls, ("", {}))
+        if prop in props:
+            return props[prop]
+        cls = base
+    return _NATIVE_PROPS.get(prop, "")
 
 
 def _default_value(t, value):
@@ -7333,6 +7967,26 @@ _HEAD_RE = {
     "function": re.compile(r"\s*(\w+)"),
     "event": re.compile(r"\s*(\w+)"),
 }
+_PARAMS_RE = re.compile(r"\s*\(([^)]*)\)")
+
+
+def _param_types(text):
+    """The types of a function's parameters as written between its brackets, in one spelling:
+    "optional a, b : int, out c : array< CName >" -> ["int", "int", "array<name>"] (compare them
+    without case: scripts don't mind it)
+    (names before a type share it). Names, optional and out don't matter for a match."""
+    out, waiting = [], 0
+    for part in text.split(","):
+        if ":" in part:
+            raw = re.sub(r"\s+", "", part.split(":", 1)[1])
+            t = _ws_type(_ws_engine_type(raw))           # CName and name are one type, Int32 and int too
+            out.extend([t] * (waiting + 1))
+            waiting = 0
+        elif part.strip():
+            waiting += 1
+    return out
+
+
 _INDEX_CACHE = {}
 
 
@@ -7342,11 +7996,12 @@ def script_index_text(text):
     'state_base': {state: base state}, 'members': {'class.function'} for the functions and events
     declared in a class or state (native 'import' ones too), 'globals': {function} for the ones
     outside any class, 'annotated': [(annotation, class, function)] for @wrapMethod and the like,
-    and 'spelt': {lower: as written}}. All names lower case. A state is named in full, its
+    'params': {'m:class.function' / 'g:function' / 'a:annotation:class:function': [parameter types]}
+    (_param_types), and 'spelt': {lower: as written}}. All names lower case. A state is named in full, its
     machine and its name together ('w3horsecomponentstateexploration'); its base in state_base is
     the base state's own name, as written after extends."""
     out = {"types": {}, "states": {}, "state_base": {}, "members": set(), "globals": set(),
-           "annotated": [], "spelt": {}}
+           "annotated": [], "spelt": {}, "params": {}}
     stack, pending, ann = [], None, None            # stack: ("class", name) / ("block", None)
     for m in _DECL_TOKEN_RE.finditer(text):
         if m.group("ann"):
@@ -7394,14 +8049,22 @@ def script_index_text(text):
                 out["state_base"][full] = h.group(3).lower()       # a state's name, resolved later
             pending = ("state", full)
         else:                                         # function / event
+            pm = _PARAMS_RE.match(text, h.end())
+            types = _param_types(pm.group(1)) if pm else None
             if ann and ann[0] in ("wrapmethod", "replacemethod", "addmethod"):
                 out["annotated"].append((ann[0], ann[1], low))
                 if ann[0] == "addmethod" and ann[1]:
                     out["members"].add(f"{ann[1]}.{low}")
+                if types is not None:
+                    out["params"].setdefault(f"a:{ann[0]}:{ann[1]}:{low}", types)
             elif owner:
                 out["members"].add(f"{owner}.{low}")
+                if types is not None:
+                    out["params"].setdefault(f"m:{owner}.{low}", types)
             elif not stack:
                 out["globals"].add(low)
+                if types is not None:
+                    out["params"].setdefault(f"g:{low}", types)
             ann = None
             pending = ("block", None)                 # its body, if it has one
     return out
@@ -7418,7 +8081,8 @@ def _index_in(data):
     try:
         return {"types": dict(data["types"]), "states": dict(data["states"]), "state_base": dict(data["state_base"]),
                 "members": set(data["members"]), "globals": set(data["globals"]),
-                "annotated": [tuple(a) for a in data["annotated"]], "spelt": dict(data["spelt"])}
+                "annotated": [tuple(a) for a in data["annotated"]], "spelt": dict(data["spelt"]),
+                "params": dict(data["params"])}
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -7433,14 +8097,15 @@ def script_index(path, keep=True):
     sig = (str(path), st.st_size, st.st_mtime_ns)
     hit = _INDEX_CACHE.get(sig)
     if hit is None:
-        kept = KEPT.get("idx2", str(path), st) if keep else KEPT.MISSING
+        kept = KEPT.get("idx3", str(path), st) if keep else KEPT.MISSING
         hit = _index_in(kept) if isinstance(kept, dict) else None
         if hit is None:
             text = _script_text(path)
             hit = script_index_text(text) if text else {}
             if keep and hit:
-                KEPT.put("idx2", str(path), st, _index_out(hit))
-                KEPT.drop("idx", str(path))                  # the old shape, states by short name
+                KEPT.put("idx3", str(path), st, _index_out(hit))
+                KEPT.drop("idx2", str(path))                 # the old shapes: no parameters
+                KEPT.drop("idx", str(path))                  # (and states by short name)
         if len(_INDEX_CACHE) > 20000:
             _INDEX_CACHE.clear()
         _INDEX_CACHE[sig] = hit
@@ -7449,7 +8114,7 @@ def script_index(path, keep=True):
 
 def merge_index(into, idx):
     """Add one script's index to a combined one (a folder's, or the game's)."""
-    for k in ("types", "states", "state_base", "spelt"):
+    for k in ("types", "states", "state_base", "spelt", "params"):
         for name, v in idx.get(k, {}).items():
             into.setdefault(k, {}).setdefault(name, v)
     for k in ("members", "globals"):
@@ -7468,7 +8133,8 @@ def game_script_index(scripts_dir):
     key = str(scripts_dir)
     hit = _GAME_INDEX.get(key)
     if hit is None:
-        hit = {"types": {}, "states": {}, "state_base": {}, "members": set(), "globals": set(), "annotated": [], "spelt": {}}
+        hit = {"types": {}, "states": {}, "state_base": {}, "members": set(), "globals": set(), "annotated": [],
+               "spelt": {}, "params": {}}
         if scripts_dir and Path(scripts_dir).is_dir():
             paths = sorted(Path(dp, f) for dp, _dn, files in os.walk(scripts_dir)
                            for f in files if f.lower().endswith(".ws"))
@@ -7477,7 +8143,7 @@ def game_script_index(scripts_dir):
                 st = os.stat(scripts_dir)
             except OSError:
                 sig = st = None
-            kept = KEPT.get("gameidx2", key, st) if st else KEPT.MISSING
+            kept = KEPT.get("gameidx3", key, st) if st else KEPT.MISSING
             done = _index_in(kept[1]) if isinstance(kept, list) and len(kept) == 2 and kept[0] == sig else None
             if done is not None:
                 hit = done
@@ -7485,7 +8151,8 @@ def game_script_index(scripts_dir):
                 for p in paths:
                     merge_index(hit, script_index(p, keep=False))
                 if st:
-                    KEPT.put("gameidx2", key, st, [sig, _index_out(hit)])
+                    KEPT.put("gameidx3", key, st, [sig, _index_out(hit)])
+                    KEPT.drop("gameidx2", key)
                     KEPT.drop("gameidx", key)
         _GAME_INDEX[key] = hit
     return hit
@@ -15455,8 +16122,13 @@ class ModManager:
         # the same symbol added (or taken over) through annotations in two mods' own files:
         # flagged on the mod that arrived last, like a script decision
         breaks = self.compile_breaks()
+        drift = self.blob_drift()
         for d in info.values():
             d["annot"] = []
+            d["drift"] = []
+        for mid, found in drift.items():
+            if mid in info:
+                info[mid]["drift"] = found
         for mid, found in breaks.items():
             if mid in info:
                 info[mid]["breaks"] = found
@@ -15587,7 +16259,7 @@ class ModManager:
         """A mod folder's scripts, indexed: its loose scripts (script_index) and its precompiled
         ones (rsblob_symbols) together, as one script_index-shaped dict plus 'blob_annotated'."""
         out = {"types": {}, "states": {}, "state_base": {}, "members": set(), "globals": set(),
-               "annotated": [], "spelt": {}, "blob_annotated": [], "files": {}}
+               "annotated": [], "spelt": {}, "params": {}, "blob_annotated": [], "files": {}}
         content = ci_child(root, "content") if root else None
         scripts = ci_child(content, "scripts") if content else None
         for dp, _dn, files in os.walk(content) if content and content.is_dir() else ():
@@ -15631,13 +16303,40 @@ class ModManager:
     # the root of every class, never declared in a script
     _ROOT_TYPES = {"iscriptable", "cobject"}
 
+    def blob_drift(self, work=False):
+        """{mod id: [drift]} (rsblob_drift) for every loaded precompiled mod: what in it was built
+        against other game scripts than the ones installed. Only what's worked out already, unless
+        work: self.drift_pending says whether something was left for later (MainWindow works it
+        out in the background and redraws)."""
+        cl = self.clashes()
+        scripts = ci_path(self.game, VANILLA_SCRIPTS)
+        out, pending = {}, False
+        for low in sorted(cl["blobs"]):
+            _name, mid, _res = cl["folders"][low]
+            if mid is None:
+                continue
+            content = ci_child(self._folder_path(low), "content")
+            for dp, _dn, files in os.walk(content) if content else ():
+                for f in sorted(files):
+                    if f.lower().endswith(".rsblob"):
+                        got = rsblob_drift(Path(dp, f), scripts, kept_only=not work)
+                        if got is None:
+                            pending = True
+                        elif got:
+                            out.setdefault(mid, []).extend(got)
+        self.drift_pending = pending
+        return out
+
     def compile_breaks(self):
         """{mod id: [break]} for what in a mod's scripts the game can't compile against: an
         annotation (@wrapMethod, @replaceMethod, @addMethod, @addField) on a class no script
         declares, a @wrapMethod / @replaceMethod of a function its class doesn't have (nor any
         class it extends), and a class built on a class nothing loaded declares. Usually a mod
         made for another game version, or one that needs a mod that's missing or switched off.
-        A break: {'what': 'class' / 'function' / 'base', 'shown', 'ann' (as written, or ''),
+        Also a loose @wrapMethod whose parameters aren't the game function's: CDPR's REDkit notes say
+        a wrapper needs the same signature ('params', with 'mine' and 'theirs': the types). A @replaceMethod
+        isn't checked for that (not documented either way); precompiled mods are rsblob_drift's.
+        A break: {'what': 'class' / 'function' / 'base' / 'params', 'shown', 'ann' (as written, or ''),
         'file' (a loose script, or ''), 'provider' (a mod that's switched off and has it, or None)}.
         Worked out once per sync, from every loaded folder's scripts and the game's."""
         cl = self.clashes()
@@ -15695,6 +16394,27 @@ class ModManager:
                     return True
                 cls = types.get(cls) if cls in types else state_parent(cls)
             return False
+        def game_params(cls, fn):
+            """The parameter types of the game's function a wrapper wraps: its class's or one it builds
+            on. None when the game doesn't declare it (a mod adds it, or an engine class: unknowable)."""
+            seen = set()
+            while cls and cls not in seen:
+                seen.add(cls)
+                got = game["params"].get(f"m:{cls}.{fn}")
+                if got is not None:
+                    return got
+                if f"{cls}.{fn}" in members:
+                    return None                                  # declared, but not by the game's scripts
+                cls = types.get(cls) if cls in types else state_parent(cls)
+            return None
+        # a mod's own copy of a game script may declare the function with other parameters: the
+        # wrapper is then fine against that copy, so it's left alone
+        low_list = lambda ts: [t.lower() for t in ts]
+        copied = {}
+        for idx in folders.values():
+            for k, v in idx["params"].items():
+                if k.startswith(("m:", "g:")):
+                    copied.setdefault(k, []).append(low_list(v))
         # what switched-off mods would provide, to say which one a mod needs
         off = {}
         for m in self.mods:
@@ -15712,13 +16432,24 @@ class ModManager:
             idx = folders[low]
             sp = lambda n: idx["spelt"].get(n) or game["spelt"].get(n) or n
             found = []
-            for ann, cls, fn in [(a, c, f) for a, c, f in idx["annotated"]] + [(a, c, f) for a, c, f in idx["blob_annotated"]]:
+            # a folder with a precompiled.rsblob: the game uses the blob, not the loose scripts beside it
+            # (mods ship their sources there: Shared Utils' define the blob's own classes again, which
+            # would be "already defined" if both were compiled, and the game starts fine with it). So
+            # only the blob's annotations count; an outdated source file beside it breaks nothing.
+            loose = [] if low in cl["blobs"] else idx["annotated"]
+            for ann, cls, fn in [(a, c, f) for a, c, f in loose] + [(a, c, f) for a, c, f in idx["blob_annotated"]]:
                 label = {"wrapmethod": "@wrapMethod", "replacemethod": "@replaceMethod", "addmethod": "@addMethod",
                          "addfield": "@addField"}.get(ann, "@" + ann)
                 where = idx["files"].get((ann, cls, fn), "")
                 if not cls:
                     if ann in ("wrapmethod", "replacemethod") and fn not in globs:
                         found.append({"what": "function", "shown": sp(fn), "ann": label, "file": where, "provider": None})
+                    elif ann == "wrapmethod" and (ann, cls, fn) in idx["files"]:
+                        mine, theirs = idx["params"].get(f"a:{ann}::{fn}"), game["params"].get(f"g:{fn}")
+                        if mine is not None and theirs is not None and low_list(mine) != low_list(theirs) \
+                                and low_list(mine) not in copied.get(f"g:{fn}", []):
+                            found.append({"what": "params", "shown": sp(fn), "ann": label, "file": where,
+                                          "provider": None, "mine": mine, "theirs": theirs})
                     continue
                 if not known(cls):
                     found.append({"what": "class", "shown": f"{sp(cls)}.{sp(fn)}", "ann": label, "file": where,
@@ -15726,6 +16457,13 @@ class ModManager:
                 elif ann in ("wrapmethod", "replacemethod") and not has_member(cls, fn):
                     found.append({"what": "function", "shown": f"{sp(cls)}.{sp(fn)}", "ann": label, "file": where,
                                   "provider": None})
+                elif ann == "wrapmethod" and (ann, cls, fn) in idx["files"]:     # a loose wrapper
+                    mine = idx["params"].get(f"a:{ann}:{cls}:{fn}")
+                    theirs = game_params(cls, fn)
+                    if mine is not None and theirs is not None and low_list(mine) != low_list(theirs) \
+                            and low_list(mine) not in copied.get(f"m:{cls}.{fn}", []):
+                        found.append({"what": "params", "shown": f"{sp(cls)}.{sp(fn)}", "ann": label, "file": where,
+                                      "provider": None, "mine": mine, "theirs": theirs})
             for cls, base in list(idx["types"].items()) + [(f, state_parent(f)) for f in idx["state_base"]]:
                 if base and not known(base):
                     found.append({"what": "base", "shown": f"{sp(cls)} extends {sp(base)}", "ann": "", "file": "",
@@ -16173,7 +16911,7 @@ QScrollBar[idle="true"]::handle {{ background: transparent; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
 
-QMenu {{ background: {C['raised']}; border: 1px solid {C['ridge']}; border-radius: 8px; padding: 6px;
+QMenu {{ background: {C['raised']}; border: 1px solid {C['ridge']}; border-radius: {8 if SOFT_SHADOWS else 0}px; padding: 6px;
          margin: {MENU_SHADOW[1]}px {MENU_SHADOW[0]}px {MENU_SHADOW[2]}px {MENU_SHADOW[0]}px; }}
 QMenu::item {{ padding: 7px 22px 7px 14px; border-radius: 5px; }}
 QMenu[icons="true"]::item {{ padding: 7px 22px 7px 10px; }}
@@ -16242,7 +16980,7 @@ class _FocusGuard(QObject):
                 QApplication.sendEvent(area.viewport(), e)
             return True
         if isinstance(obj, QMenu):
-            if t == QEvent.Type.Polish and not obj.property("roundMenu"):
+            if t == QEvent.Type.Polish and SOFT_SHADOWS and not obj.property("roundMenu"):
                 # every menu (right-click, submenus, text fields' own) gets see-through corners
                 # and room around it for a soft shadow, like the tooltips
                 obj.setProperty("roundMenu", True)
@@ -16426,6 +17164,17 @@ def menu_icon(kind, red=False):
 # room around a menu for its shadow: sides, top, bottom. Kept equal: Qt gives a menu the same
 # space at its top and bottom, so a deeper bottom margin would eat the padding under the last item
 MENU_SHADOW = (10, 10, 10)
+SOFT_SHADOWS = True     # see apply_theme: off on X11
+
+
+def _soft_shadows_off():
+    """No see-through popups on X11 (apply_theme). There a menu's window type can only change by
+    making its window anew, and doing that while the menu opens left it a tiny box at its first
+    showing on some setups (a report from Debian with KDE, and with Xfce and i3: the menu right
+    the second time). A see-through margin also needs a compositor there, black without one.
+    So menus and dropdown lists are plain square boxes on X11; Wayland keeps the soft ones."""
+    global MENU_SHADOW, SOFT_SHADOWS
+    MENU_SHADOW, SOFT_SHADOWS = (0, 0, 0), False
 
 
 def paint_menu_shadow(menu):
@@ -16474,6 +17223,8 @@ def apply_theme(app):
         app.installEventFilter(_FOCUS_GUARD)
     _write_ui_icons()
     app.setStyle("Fusion")
+    if QGuiApplication.platformName() == "xcb":
+        _soft_shadows_off()
     # Inter for the interface when it's installed (code keeps its monospaced font);
     # otherwise the desktop's own font, same size either way
     if "Inter" in QFontDatabase.families():
@@ -18574,28 +19325,12 @@ class SetupDialog(RememberingDialog):
         self.login_state = QLabel(objectName="Muted")
         self.login_btn = QPushButton()
         self.login_btn.clicked.connect(self._login_clicked)
-        self.key = QLineEdit(cfg.get("nexus_key", ""))
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        # a developer's key file (see NEXUS_KEY_FILE): said after the version at the bottom, its tooltip this
-        self.key_note = QLabel("Developer key", objectName="Muted")
-        self.key_note.setToolTip(f"Nexus: the personal API key in {key_file()}\nFor testing until this app has its "
-                                 "Nexus login. Delete the file to stop using it.")
-        show = QPushButton("Show")
-        show.setCheckable(True)
-        show.toggled.connect(lambda on: (self.key.setEchoMode(
-            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password), show.setText("Hide" if on else "Show")))
         if NEXUS_CLIENT_ID:
             heading("Nexus")
             line("Account", self.login_state, self.login_btn)
-            for w in (self.key, show, self.key_note):
-                w.hide()
             self._show_login()
-        elif file_key():
-            # a developer's key file: said after the version at the bottom, no section of its own
-            for w in (self.key, show, self.key_note, self.login_state, self.login_btn):
-                w.hide()
         else:
-            for w in (self.key, show, self.key_note, self.login_state, self.login_btn):
+            for w in (self.login_state, self.login_btn):
                 w.hide()
 
         # the font the Script Decisions window shows code in, with a line to judge it by
@@ -18720,17 +19455,14 @@ class SetupDialog(RememberingDialog):
         logo = QLabel()
         logo.setPixmap(app_icon().pixmap(QSize(56, 56), self.devicePixelRatioF()))
         logo.setFixedSize(56, 56)
-        dev = bool(file_key())                          # a developer's key file: said after the version
         link = (f"<a href='{html.escape(APP_URL)}' style='color:{C['bronze_muted']}; text-decoration:none'>"
                 f"GitHub</a>")                          # the project page: a link, quiet like the rest
         about = self.about = QLabel(f"<b>{html.escape(APP_NAME)}</b><br><span style='color:{C['ash']}'>Version "
-                                    f"{html.escape(APP_VERSION)}  ·  {link}{'  ·  Developer key' if dev else ''}"
+                                    f"{html.escape(APP_VERSION)}  ·  {link}"
                                     f"</span>")
         about.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         about.linkActivated.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
-        tip = self.key_note.toolTip() if dev else ""
-        about.setToolTip(tip)
-        about.linkHovered.connect(lambda url: about.setToolTip(url or tip))   # on the link: where it goes
+        about.linkHovered.connect(lambda url: about.setToolTip(url or ""))   # on the link: where it goes
         foot.addWidget(logo, 0, Qt.AlignmentFlag.AlignVCenter)
         foot.addWidget(about, 0, Qt.AlignmentFlag.AlignVCenter)
         foot.addStretch(1)
@@ -18951,8 +19683,7 @@ class SetupDialog(RememberingDialog):
         p = normalize_prefix(self.prefix.text())
         return {"game_dir": str(Path(self.game.text()).expanduser()),
                 "prefix": str(p) if p else "",
-                **(dict(self._sso) if NEXUS_CLIENT_ID else
-                   {"nexus_key": self.key.text().strip()} if self.key.isVisibleTo(self) else {}),
+                **(dict(self._sso) if NEXUS_CLIENT_ID else {}),
                 "merger_path": self.merger.text().strip(),
                 "code_font": self.code_font.currentText(),
                 "code_size": self.code_size.value(),
@@ -22523,11 +23254,14 @@ class QuietWheelCombo(QComboBox):
         # its open list gets the soft shadow the menus and tooltips have: a see-through margin
         # around the list, the shadow painted into it
         box = self.view().parentWidget()
-        box.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        box.setWindowFlags(box.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+        if SOFT_SHADOWS:                                  # not on X11 (_soft_shadows_off)
+            box.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            box.setWindowFlags(box.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+            box.installEventFilter(self)
         box.setObjectName("MenuComboPopup")
-        box.setStyleSheet("QFrame#MenuComboPopup { background: transparent; border: 0; }")   # only the frame, not the list
-        box.installEventFilter(self)
+        # its own style also has Qt style the list's rows again (their padding): set either way
+        box.setStyleSheet("QFrame#MenuComboPopup { background: transparent; border: 0; }" if SOFT_SHADOWS
+                          else "QFrame#MenuComboPopup { border: 0; }")
 
     def showPopup(self):
         # its list drops under the field (combobox-popup: 0 in the window style), not over it with the
@@ -24369,7 +25103,7 @@ class EditModDialog(ModFieldsMixin, ListFit, RememberingDialog):
 
 
 # --- Nexus "Mod Manager Download" (nxm:// links) ----------------------------------
-# While the app is open and has an API key, it's the system's handler for nxm:// links: the
+# While the app is open and logged in to Nexus, it's the system's handler for nxm:// links: the
 # browser hands the link to a second copy of the app, which passes it to the open window over
 # a local socket and quits. On close, whatever handled nxm:// before gets it back. Links for
 # other games go to that previous handler, so nothing else stops working meanwhile.
@@ -24453,7 +25187,7 @@ def _mimeapps_set(path, value, key=NXM_MIME):
     """Set (or with None, remove) key in [Default Applications]; every other line is kept."""
     path = Path(path)
     try:
-        raw = path.read_text(errors="ignore")
+        raw = path.read_text(errors="surrogateescape")   # bytes that aren't UTF-8 go back out as they were
     except FileNotFoundError:
         if value is None:
             return
@@ -24488,7 +25222,7 @@ def _mimeapps_set(path, value, key=NXM_MIME):
     if new != raw:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".w3mm-tmp")
-        tmp.write_text(new)
+        tmp.write_text(new, errors="surrogateescape")
         os.replace(tmp, path)
 
 
@@ -26213,7 +26947,7 @@ class DownloadsPanel(QWidget):
         self._hits = hits
 
     def nexus_ok(self):
-        """Can Nexus downloads come in (a login, or a personal key in a testing build)?"""
+        """Can Nexus downloads come in (the Nexus login)?"""
         return nexus_on(self.main.cfg) and bool(self.api_key())
 
     def refresh_empty(self):
@@ -26287,7 +27021,7 @@ class MainWindow(RememberSize, QMainWindow):
         self.resize(1100, 700)
         self.cfg = load_config()
         if NEXUS_CLIENT_ID and self.cfg.get("nexus_key") and (self.cfg.get("nexus_login") != "oauth" or not oauth_tokens()):
-            # a personal key pasted before the app had its Nexus login: Nexus wants the login now
+            # said logged in, but the login's tokens are gone: logged out
             self.cfg["nexus_key"] = ""
             save_config(self.cfg)
         self.mgr = None
@@ -26755,8 +27489,7 @@ class MainWindow(RememberSize, QMainWindow):
         self.resize(target.size())
 
     def _update_nxm(self):
-        """Take nxm:// links while the app is open and has a Nexus login (or a personal key in a
-        testing build), and only then. The downloads panel is there either way: it also holds
+        """Take nxm:// links while the app is open and has a Nexus login, and only then. The downloads panel is there either way: it also holds
         the archives you installed from your own files."""
         on = nexus_on(self.cfg) and bool(self.cfg.get("nexus_key"))
         self.downloads.refresh_visible()
@@ -27027,6 +27760,24 @@ class MainWindow(RememberSize, QMainWindow):
         perf_stop(prof, "redraw list", total)
         self._show_all_off()
 
+    def _fill_drift(self):
+        """Work out, in the background, which precompiled mods were built for another game version
+        (the first time reads the game's scripts: a few seconds), then redraw the list with it."""
+        job = self._drift_job = Worker(self.mgr.blob_drift, True)
+        job.label = "checking precompiled scripts against the game's"
+
+        def done(_res):
+            self._drift_job = None
+            if not self.mgr.drift_pending:
+                self._drift_tries = 0                    # all worked out: a mod installed later gets its turn
+            KEPT.save()
+            QTimer.singleShot(0, self.refresh)
+        job.done.connect(done)
+        job.failed.connect(lambda _msg: setattr(self, "_drift_job", None))
+        job.finished.connect(lambda: self._workers.remove(job) if job in self._workers else None)
+        self._workers.append(job)
+        job.start()
+
     def _rebuild_list(self):
         self.downloads.refresh_actions()
         self._populating = True
@@ -27035,6 +27786,10 @@ class MainWindow(RememberSize, QMainWindow):
         self.tree.clear()
         a = time.perf_counter()
         info = self.mgr.analysis()
+        if (getattr(self.mgr, "drift_pending", False) and getattr(self, "_drift_job", None) is None
+                and getattr(self, "_drift_tries", 0) < 3):
+            self._drift_tries = getattr(self, "_drift_tries", 0) + 1   # never round and round
+            self._fill_drift()
         rows = self.mgr.settings_priorities()
         self._link_groups = self.mgr.link_groups()
         if time.perf_counter() - a >= PERF_MIN:
@@ -27135,18 +27890,23 @@ class MainWindow(RememberSize, QMainWindow):
                                             "A safety check stopped it, so the higher priority's copy is used. "
                                             "If it's your decision, change it: Right-click → Script decisions…")))
             brk = d.get("breaks") or []
-            if d["annot"] or d["pre_used"] or d["pre_wrap"] or brk:
+            drift = d.get("drift") or []
+            if d["annot"] or d["pre_used"] or d["pre_wrap"] or brk or drift:
                 # functions and variables more than one mod's scripts claim: one chip, red when
                 # something can't work at all, amber when only one version of it is used
-                n = len(d["annot"]) + len(d["pre_used"]) + len(d["pre_wrap"]) + len(brk)
+                n = len(d["annot"]) + len(d["pre_used"]) + len(d["pre_wrap"]) + len(brk) + len(drift)
                 chips.append((f"ƒ {n}", "bad" if d["annot"] or brk else "warn"))
                 me = m["name"]
                 if brk:
                     # what its scripts point at that isn't there: the game's scripts don't compile
                     lines = []
                     for b in brk:
-                        why = {"class": "no such class", "function": "no such function",
-                               "base": "no such class to build on"}[b["what"]]
+                        if b["what"] == "params":
+                            why = (f"Its parameters: ({', '.join(b['mine'])}) · "
+                                   f"the game's: ({', '.join(b['theirs'])})")
+                        else:
+                            why = {"class": "no such class", "function": "no such function",
+                                   "base": "no such class to build on"}[b["what"]]
                         if b["provider"]:
                             why = f"{b['provider']} has it, but it's switched off"
                         line = (f"<span style='color:{C['silver']}'>{html.escape((b['ann'] + ' ') if b['ann'] else '')}"
@@ -27155,10 +27915,30 @@ class MainWindow(RememberSize, QMainWindow):
                             line += "<br>" + file_html(f"content/scripts/{b['file']}")
                         lines.append(f"<p style='margin:10px 0 0 0'>{line}</p>")
                     attach((0, tip_section(f"Won't compile · {len(brk)}", "blood", lines,
-                                           "Its scripts point at something no loaded script has, so the game's scripts "
-                                           "won't compile and the game won't start. Usually a mod made for another game "
-                                           "version, or one that needs a mod that's missing or switched off.")))
+                                           "Its scripts point at something no loaded script has, or don't match the "
+                                           "game's version of it, so the game's scripts won't compile and the game won't "
+                                           "start. Usually a mod made for another game version, or one that needs a mod "
+                                           "that's missing or switched off.")))
 
+                if drift:
+                    # its precompiled scripts, built against other game scripts than these
+                    lines = []
+                    for x in drift:
+                        if x["what"] == "call":
+                            where = x["in"][0] if len(x["in"]) == 1 else f"{x['in'][0]} and {len(x['in']) - 1} more"
+                            head = html.escape(x["shown"])
+                            why = (f"Called with {x['mod']} argument{'s' if x['mod'] != 1 else ''}, "
+                                   f"the game's takes {x['game']}<br>In {html.escape(where)}")
+                        else:
+                            head = html.escape(("@wrapMethod " if x["what"] == "wrap" else "@replaceMethod ") + x["shown"])
+                            why = (f"Its parameters: ({html.escape(', '.join(x['mod']))})<br>"
+                                   f"The game's: ({html.escape(', '.join(x['game']))})")
+                        lines.append(f"<p style='margin:10px 0 0 0'><span style='color:{C['silver']}'>{head}</span>"
+                                     f"<br><span style='color:{C['ash']}'>{why}</span></p>")
+                    attach((0, tip_section(f"Made for another game version · {len(drift)}", "bronze_hi", lines,
+                                           "Its precompiled scripts were built against a different version of the "
+                                           "game's scripts, so these parts may misbehave or do nothing. "
+                                           "Look for an update of the mod.")))
                 if d["annot"]:
                     blocks = fn_groups([(shown, [], [me] + list(others), (),
                                          "Both precompiled: what the game does then isn't known." if blob_only else "")
@@ -28491,8 +29271,7 @@ class MainWindow(RememberSize, QMainWindow):
         worker.start()
 
     def check_updates(self, only=None, force=False):
-        # with a login (or a personal key in a testing build): Nexus's API as always; without one,
-        # its public GraphQL API (no key needed)
+        # with the Nexus login: Nexus's API as always; without it, its public GraphQL API (no login needed)
         key = self.cfg.get("nexus_key", "").strip() if nexus_on(self.cfg) else ""
         pool = [m for m in self.mgr.mods if only is None or m["id"] in only]
         without = [m for m in pool if not m.get("nexus")]
